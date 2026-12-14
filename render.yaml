@@ -1,0 +1,16 @@
+# Render Blueprint — free web service (no card). Deploy: render.com > New > Blueprint,
+# connect the repo containing this folder, or New > Web Service > Docker with root dir app/film-pipeline.
+services:
+  - type: web
+    name: concertit-film-pipeline
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: DATA_DIR
+        value: /app/data
+      - key: FILM_WIDTH
+        value: '720'
+      - key: FILM_HEIGHT
+        value: '1280'
