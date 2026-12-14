@@ -1,31 +1,78 @@
 #!/usr/bin/env node
-/** ConcertIt film-pipeline worker: clip upload storage + automatic ffmpeg splice.
+/** ConcertIt film-pipeline worker: clip upload storage + professional
+ *  timestamp-synced, audio-refined, best-shot automatic ffmpeg splice.
+ *
  *  PUT  /jobs/:showId/clips/:clipId   raw video bytes (streamed to disk)
- *  POST /render {showId, artist, cut, segments:[{clipId,startSec,endSec}]}
- *  GET  /jobs/:showId                 {stage, filmUrl, fanAngles, error}
+ *  POST /render {showId, artist, cut, segments:[{
+ *         clipId, startSec, endSec, score,
+ *         timelineStartMs,  // epoch ms of source time 0 (capture start);
+ *                           // segment master start = timelineStartMs + startSec*1000
+ *         capturedAtMs,     // fallback capture-start epoch ms if timelineStartMs absent
+ *         durationSec }]}
+ *  GET  /jobs/:showId                 {stage, filmUrl, fanAngles, analysis,
+ *                                      chosenSegments, error, ...}
  *  GET  /films/:showId.mp4            finished film (Range supported)
  *  GET  /health
+ *
+ *  How a film is built (never a placeholder; <1 usable clip fails the job):
+ *   1. Probe + analyse every clip from its actual media: sampled-frame
+ *      sharpness/exposure/contrast/saturation/motion, black/frozen rejection,
+ *      per-second window scores, audio RMS/clipping/silence, resolution/fps.
+ *   2. Audio sync refinement: mono PCM onset envelope (100 Hz) cross-correlated
+ *      against the best anchor angle, searching +/-3 s around the timestamp
+ *      prediction. Applied only when the correlation peak is confident;
+ *      syncOffsetMs + syncConfidence are recorded per clip.
+ *   3. Master timeline partition: overlapping angles never replay the same
+ *      moment. The covered timeline is cut into intervals (angle boundaries +
+ *      1 s grid), the best-scoring covering angle wins each interval (with a
+ *      small incumbent bonus), adjacent wins merge, shots under ~2.5 s are
+ *      absorbed by a covering neighbour. Gaps are spliced out (film = covered
+ *      moments only, no black gaps), cuts stay aligned to the master timeline.
+ *   4. Render: portrait FILM_WIDTH x FILM_HEIGHT (default 720x1280), 30 fps,
+ *      H.264 crf ~21 veryfast, AAC 48 kHz, 80 ms audio crossfades at cuts,
+ *      two-pass loudnorm + limiter, 0.15 s head/tail trim at film edges,
+ *      faststart. Sequential ffmpeg throughout (512 MB hosts).
+ *
  *  Storage: DATA_DIR (default ./data). On ephemeral hosts the film lives
  *  until spin-down; the app re-runs the pipeline on launch and the worker
  *  re-renders from re-uploaded angles, so nothing is lost permanently.
  */
 import { createServer } from 'node:http';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { execFile } from 'node:child_process';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 
 const exec = promisify(execFile);
+export const PIPELINE_VERSION = '2.0.0-sync-bestshot';
 const PORT = Number(process.env.PORT ?? 8787);
 const DATA = process.env.DATA_DIR ?? join(process.cwd(), 'data');
 const MAX_CLIP_BYTES = 2 * 1024 * 1024 * 1024;
+const FILM_W = clampInt(process.env.FILM_WIDTH, 720, 144, 2160);
+const FILM_H = clampInt(process.env.FILM_HEIGHT, 1280, 144, 3840);
+const FILM_CRF = clampInt(process.env.FILM_CRF, 21, 16, 32);
+const FILM_PRESET = ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium'].includes(process.env.FILM_PRESET)
+  ? process.env.FILM_PRESET : 'veryfast';
+const MIN_SHOT_SEC = 2.5;
+const EDGE_TRIM_SEC = 0.15;
+const XFADE_SEC = 0.08;
+const SYNC_SEARCH_MS = 3000;
+const ENVELOPE_HZ = 100; // 10 ms onset-envelope hop
+
 mkdirSync(DATA, { recursive: true });
-const safe = (s) => String(s).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+const safe = (s) => String(s ?? '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
 const clipPath = (show, clip) => join(DATA, safe(show), `${safe(clip)}.mp4`);
 const filmPath = (show) => join(DATA, safe(show), 'directors-cut.mp4');
 const metaPath = (show) => join(DATA, safe(show), 'job.json');
 const jobs = new Map();
+
+function clampInt(v, dflt, lo, hi) { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt; }
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const round = (v, d = 3) => { const p = 10 ** d; return Math.round(v * p) / p; };
+const mean = (a) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0);
+
 function loadMeta(show) {
   if (jobs.has(show)) return jobs.get(show);
   try { const m = JSON.parse(readFileSync(metaPath(show), 'utf8')); jobs.set(show, m); return m; }
@@ -34,89 +81,706 @@ function loadMeta(show) {
 function saveMeta(show, m) { mkdirSync(join(DATA, safe(show)), { recursive: true }); jobs.set(show, m); writeFileSync(metaPath(show), JSON.stringify(m, null, 2)); }
 const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }).end(JSON.stringify(obj)); };
 
-async function hasAudio(file) {
-  try { const { stdout } = await exec('ffprobe', ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', file]); return stdout.trim().length > 0; }
-  catch { return false; }
+/** Run ffmpeg, streaming stdout chunks to onChunk. Bounded memory. */
+function ffmpegStream(args, onChunk) {
+  return new Promise((resolve, reject) => {
+    const p = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    p.stdout.on('data', onChunk);
+    p.stderr.on('data', (c) => { err = (err + c).slice(-4000); });
+    p.on('error', reject);
+    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}: ${err.slice(-600)}`))));
+  });
+}
+async function ffmpeg(args) {
+  try { return await exec('ffmpeg', args, { maxBuffer: 16 * 1024 * 1024 }); }
+  catch (e) { throw new Error(`ffmpeg failed: ${String(e.stderr ?? e.message).slice(-600)}`); }
+}
+
+/* ------------------------------------------------------------------ probe */
+async function probe(file) {
+  const { stdout } = await exec('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file],
+    { maxBuffer: 4 * 1024 * 1024 });
+  const data = JSON.parse(stdout);
+  const v = (data.streams ?? []).find((s) => s.codec_type === 'video');
+  const a = (data.streams ?? []).find((s) => s.codec_type === 'audio');
+  if (!v) throw new Error('no video stream');
+  const fpsOf = (r) => { const [n, d] = String(r ?? '').split('/').map(Number); return d ? n / d : (Number(r) || 0); };
+  const durationSec = Number(data.format?.duration ?? v.duration ?? 0);
+  return {
+    width: v.width ?? 0, height: v.height ?? 0, codec: v.codec_name ?? null,
+    fps: round(fpsOf(v.avg_frame_rate) || fpsOf(v.r_frame_rate), 2),
+    durationSec: round(durationSec), sizeBytes: Number(data.format?.size ?? 0),
+    hasAudio: Boolean(a), audioCodec: a?.codec_name ?? null,
+    audioSampleRate: a ? Number(a.sample_rate ?? 0) : 0, audioChannels: a?.channels ?? 0,
+  };
+}
+
+/* ------------------------------------------------------- frame analysis */
+// Component scorers, all 0..100.
+const sharpScore = (lapVar) => clamp(((Math.log10(lapVar + 1) - 0.3) / 3.0) * 100, 0, 100);
+const exposureScore = (m) => (m >= 80 && m <= 175 ? 100 : clamp(100 - (m < 80 ? (80 - m) * 1.6 : (m - 175) * 1.4), 0, 100));
+const contrastScore = (std) => clamp((std / 48) * 100, 0, 100);
+const saturationScore = (s) => (s >= 0.12 && s <= 0.75 ? 100 : clamp(100 - (s < 0.12 ? (0.12 - s) * 700 : (s - 0.75) * 120), 0, 100));
+function stabilityScore(diff) {
+  if (diff == null) return 70;
+  if (diff < 0.3) return 25;                    // frozen / locked still
+  if (diff < 2) return 65 + diff * 12;          // gentle
+  if (diff <= 16) return 100;                   // lively but stable
+  if (diff <= 38) return 100 - (diff - 16) * 2.2;
+  return clamp(52 - (diff - 38) * 1.2, 5, 52);  // shaky / whip
+}
+const audioWindowScore = (rmsDb, clipFrac) => {
+  let s;
+  if (rmsDb <= -55) s = 8;                       // silence
+  else if (rmsDb < -34) s = 8 + (rmsDb + 55) * 3.4;
+  else if (rmsDb <= -11) s = 100;
+  else s = clamp(100 - (rmsDb + 11) * 7, 30, 100); // hot
+  return clamp(s - clipFrac * 220, 0, 100);      // clipping penalty
+};
+
+async function analyzeFrames(file, startSec, endSec) {
+  const dur = Math.max(0.1, endSec - startSec);
+  const sampleFps = clamp(180 / dur, 0.2, 2);    // <= ~180 frames, bounded
+  const S = 96, frameBytes = S * S * 3;
+  const frames = [];
+  let buf = Buffer.alloc(0), prevLuma = null, idx = 0;
+  await ffmpegStream(['-v', 'error', '-ss', String(startSec), '-i', file, '-t', String(dur),
+    '-vf', `fps=${sampleFps.toFixed(4)},scale=${S}:${S},format=rgb24`, '-f', 'rawvideo', '-'], (chunk) => {
+    buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+    while (buf.length >= frameBytes) {
+      const f = buf.subarray(0, frameBytes); buf = buf.subarray(frameBytes);
+      const luma = new Float32Array(S * S);
+      let sum = 0, sumSq = 0, satSum = 0, black = 0, clipped = 0;
+      for (let i = 0, p = 0; i < S * S; i++, p += 3) {
+        const r = f[p], g = f[p + 1], b = f[p + 2];
+        const y = 0.299 * r + 0.587 * g + 0.114 * b;
+        luma[i] = y; sum += y; sumSq += y * y;
+        const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+        satSum += mx > 0 ? (mx - mn) / mx : 0;
+        if (y < 16) black++;
+        if (y > 246 || y < 6) clipped++;
+      }
+      const n = S * S, m = sum / n;
+      const std = Math.sqrt(Math.max(0, sumSq / n - m * m));
+      // Laplacian variance (sharpness) on interior pixels.
+      let lapSum = 0, lapSq = 0, lapN = 0;
+      for (let y = 1; y < S - 1; y++) for (let x = 1; x < S - 1; x++) {
+        const i = y * S + x;
+        const lap = 4 * luma[i] - luma[i - 1] - luma[i + 1] - luma[i - S] - luma[i + S];
+        lapSum += lap; lapSq += lap * lap; lapN++;
+      }
+      const lapMean = lapSum / lapN;
+      const lapVar = Math.max(0, lapSq / lapN - lapMean * lapMean);
+      let diff = null;
+      if (prevLuma) { let d = 0; for (let i = 0; i < n; i += 4) d += Math.abs(luma[i] - prevLuma[i]); diff = d / (n / 4); }
+      prevLuma = luma;
+      frames.push({
+        t: startSec + idx / sampleFps, meanLuma: m, contrastStd: std,
+        saturation: satSum / n, lapVar, blackFrac: black / n, clippedFrac: clipped / n, diff,
+      });
+      idx++;
+    }
+  });
+  return frames;
+}
+
+/* ------------------------------------------------------- audio analysis */
+/** Decode mono PCM, keep only a 100 Hz RMS/peak/clip envelope + onset curve. */
+async function analyzeAudio(file, startSec, endSec, hasAudio) {
+  const dur = Math.max(0.1, endSec - startSec);
+  const hops = Math.max(1, Math.ceil(dur * ENVELOPE_HZ));
+  const rms = new Float32Array(hops), peak = new Float32Array(hops), clip = new Float32Array(hops);
+  if (!hasAudio) return { rms, peak, clip, onset: new Float32Array(hops), silent: true };
+  const SR = 16000, hopSamples = SR / ENVELOPE_HZ;
+  let hop = 0, inHop = 0, sumSq = 0, pk = 0, clipped = 0, carry = Buffer.alloc(0);
+  const flush = () => {
+    if (hop >= hops) return;
+    rms[hop] = Math.sqrt(sumSq / Math.max(1, inHop));
+    peak[hop] = pk; clip[hop] = clipped / Math.max(1, inHop);
+    hop++; inHop = 0; sumSq = 0; pk = 0; clipped = 0;
+  };
+  await ffmpegStream(['-v', 'error', '-ss', String(startSec), '-i', file, '-t', String(dur),
+    '-map', '0:a:0', '-ac', '1', '-ar', String(SR), '-f', 's16le', '-'], (chunk) => {
+    const b = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+    const usable = b.length - (b.length % 2);
+    for (let off = 0; off < usable; off += 2) {
+      const x = b.readInt16LE(off) / 32768;
+      sumSq += x * x; const ax = Math.abs(x); if (ax > pk) pk = ax; if (ax > 0.99) clipped++;
+      if (++inHop >= hopSamples) flush();
+    }
+    carry = b.subarray(usable);
+  });
+  if (inHop > 0) flush();
+  const onset = new Float32Array(hops);
+  for (let i = 1; i < hops; i++) {
+    onset[i] = Math.max(0, Math.log(rms[i] + 1e-4) - Math.log(rms[i - 1] + 1e-4));
+  }
+  // 30 ms smoothing: timing stays sharp, single-hop noise softens.
+  const smooth = new Float32Array(hops);
+  for (let i = 0; i < hops; i++) smooth[i] = (onset[i - 1] ?? 0) * 0.25 + onset[i] * 0.5 + (onset[i + 1] ?? 0) * 0.25;
+  let maxRms = 0; for (let i = 0; i < hops; i++) if (rms[i] > maxRms) maxRms = rms[i];
+  return { rms, peak, clip, onset: smooth, silent: maxRms < 0.0005 };
+}
+
+/** Per-~1 s window scores from frames + audio envelope. */
+function buildWindows(frames, audio, startSec, endSec) {
+  const windows = [];
+  for (let ws = Math.floor(startSec); ws < endSec; ws += 1) {
+    const inWin = frames.filter((f) => f.t >= ws && f.t < ws + 1);
+    const near = inWin.length ? inWin : frames.reduce((best, f) =>
+      (!best || Math.abs(f.t - (ws + 0.5)) < Math.abs(best.t - (ws + 0.5)) ? f : best), null) ? [frames.reduce((best, f) =>
+      (!best || Math.abs(f.t - (ws + 0.5)) < Math.abs(best.t - (ws + 0.5)) ? f : best), null)] : [];
+    const h0 = clamp(Math.round((ws - startSec) * ENVELOPE_HZ), 0, audio.rms.length);
+    const h1 = clamp(Math.round((ws + 1 - startSec) * ENVELOPE_HZ), h0, audio.rms.length);
+    let aSq = 0, aClip = 0, aPeak = 0;
+    for (let h = h0; h < h1; h++) { aSq += audio.rms[h] ** 2; aClip += audio.clip[h]; aPeak = Math.max(aPeak, audio.peak[h]); }
+    const aRms = h1 > h0 ? Math.sqrt(aSq / (h1 - h0)) : 0;
+    const rmsDb = aRms > 0 ? 20 * Math.log10(aRms) : -90;
+    const clipFrac = h1 > h0 ? aClip / (h1 - h0) : 0;
+    const comp = {
+      sharpness: mean(near.map((f) => sharpScore(f.lapVar))),
+      exposure: mean(near.map((f) => exposureScore(f.meanLuma))),
+      contrast: mean(near.map((f) => contrastScore(f.contrastStd))),
+      saturation: mean(near.map((f) => saturationScore(f.saturation))),
+      stability: (() => { const d = near.filter((f) => f.diff != null); return d.length ? mean(d.map((f) => stabilityScore(f.diff))) : 70; })(),
+      audio: audioWindowScore(rmsDb, clipFrac),
+    };
+    const blackFrac = mean(near.map((f) => f.blackFrac));
+    const meanLuma = mean(near.map((f) => f.meanLuma));
+    const diffs = near.map((f) => f.diff).filter((d) => d != null);
+    const frozen = diffs.length > 0 && mean(diffs) < 0.3;
+    let score = comp.sharpness * 0.32 + comp.exposure * 0.15 + comp.contrast * 0.12
+      + comp.saturation * 0.08 + comp.stability * 0.13 + comp.audio * 0.20;
+    if (blackFrac > 0.92 || meanLuma < 12) score *= 0.05;       // black rejection
+    else if (frozen) score *= 0.35;                              // frozen rejection
+    windows.push({
+      sourceStartSec: ws, score: round(score, 1),
+      sharpness: round(comp.sharpness, 1), exposure: round(comp.exposure, 1),
+      contrast: round(comp.contrast, 1), saturation: round(comp.saturation, 1),
+      stability: round(comp.stability, 1), audio: round(comp.audio, 1),
+      audioRmsDb: round(rmsDb, 1), audioPeak: round(aPeak), clippingFrac: round(clipFrac, 4),
+      blackFrac: round(blackFrac), frozen,
+    });
+  }
+  return windows;
+}
+
+function resolutionFpsScore(p) {
+  const px = Math.max(1, p.width * p.height);
+  const res = clamp(((Math.log2(px) - Math.log2(320 * 240)) / (Math.log2(1080 * 1920) - Math.log2(320 * 240))) * 100, 5, 100);
+  const fps = p.fps >= 24 && p.fps <= 60 ? 100 : p.fps > 60 ? 90 : clamp((p.fps / 24) * 100, 10, 100);
+  return round(res * 0.7 + fps * 0.3, 1);
+}
+
+/* ------------------------------------------------------------- sync */
+/** Pearson cross-correlation of onset envelopes over delta in +/-3 s.
+ *  Returns best correction to B's nominal timeline start, or null. */
+function correlateOffset(anchor, cand) {
+  if (anchor.audio.silent || cand.audio.silent) return null;
+  const prefix = (arr) => {
+    const s = new Float64Array(arr.length + 1), sq = new Float64Array(arr.length + 1);
+    for (let i = 0; i < arr.length; i++) { s[i + 1] = s[i] + arr[i]; sq[i + 1] = sq[i] + arr[i] * arr[i]; }
+    return { s, sq };
+  };
+  const pA = anchor.audio._prefix ??= prefix(anchor.audio.onset);
+  const pB = cand.audio._prefix ??= prefix(cand.audio.onset);
+  const results = [];
+  for (let deltaMs = -SYNC_SEARCH_MS; deltaMs <= SYNC_SEARCH_MS; deltaMs += 10) {
+    const bStart = cand.nominalStartMs + deltaMs;
+    const ovStart = Math.max(anchor.adjStartMs, bStart);
+    const ovEnd = Math.min(anchor.adjEndMs, bStart + cand.durSec * 1000);
+    const ovSec = (ovEnd - ovStart) / 1000;
+    if (ovSec < 2) continue;
+    // Anchor envelope index range for the overlap (cap 120 s, take the middle).
+    let a0 = Math.round((anchor.startSec + (ovStart - anchor.adjStartMs) / 1000 - anchor.analysisStartSec) * ENVELOPE_HZ);
+    let a1 = Math.round((anchor.startSec + (ovEnd - anchor.adjStartMs) / 1000 - anchor.analysisStartSec) * ENVELOPE_HZ);
+    if (a1 - a0 > 12000) { const mid = (a0 + a1) >> 1; a0 = mid - 6000; a1 = mid + 6000; }
+    // Envelope index shift: sourceB - sourceA is constant across the overlap.
+    const shift = Math.round((((cand.startSec - anchor.startSec)
+      - (bStart - anchor.adjStartMs) / 1000)
+      - (cand.analysisStartSec - anchor.analysisStartSec)) * ENVELOPE_HZ);
+    const b0 = a0 + shift, b1 = a1 + shift;
+    if (a0 < 0 || b0 < 0 || a1 > anchor.audio.onset.length || b1 > cand.audio.onset.length) continue;
+    const n = a1 - a0;
+    if (n < 200) continue;
+    const sumA = pA.s[a1] - pA.s[a0], sumB = pB.s[b1] - pB.s[b0];
+    const varA = (pA.sq[a1] - pA.sq[a0]) - (sumA * sumA) / n;
+    const varB = (pB.sq[b1] - pB.sq[b0]) - (sumB * sumB) / n;
+    if (varA <= 1e-9 || varB <= 1e-9) continue;
+    let sumAB = 0;
+    const oA = anchor.audio.onset, oB = cand.audio.onset;
+    for (let i = 0; i < n; i++) sumAB += oA[a0 + i] * oB[b0 + i];
+    const r = (sumAB - (sumA * sumB) / n) / Math.sqrt(varA * varB);
+    results.push({ deltaMs, r, ovSec });
+  }
+  if (!results.length) return null;
+  results.sort((x, y) => y.r - x.r);
+  const best = results[0];
+  const second = results.find((x) => Math.abs(x.deltaMs - best.deltaMs) > 200)?.r ?? 0;
+  // Parabolic sub-hop refinement around the peak.
+  const at = (d) => results.find((x) => x.deltaMs === d)?.r;
+  const rm = at(best.deltaMs - 10), rp = at(best.deltaMs + 10);
+  let refined = best.deltaMs;
+  if (rm != null && rp != null) {
+    const denom = rm - 2 * best.r + rp;
+    if (denom < 0) refined = best.deltaMs + clamp((0.5 * (rm - rp) / denom) * 10, -10, 10);
+  }
+  const atBoundary = Math.abs(best.deltaMs) >= SYNC_SEARCH_MS - 10;
+  const confident = best.r >= 0.5 && (best.r - second >= 0.05 || best.r >= 0.8)
+    && (!atBoundary || best.r >= 0.75);
+  return { deltaMs: Math.round(refined), confidence: round(clamp(best.r, 0, 1)), secondPeak: round(second), overlapSec: round(best.ovSec, 1), confident };
+}
+
+/* ------------------------------------------------- timeline partition */
+function windowScoreAt(cand, sourceSec) {
+  if (!cand.windows.length) return cand.clipScore;
+  const idx = clamp(Math.floor(sourceSec) - cand.windows[0].sourceStartSec, 0, cand.windows.length - 1);
+  return cand.windows[idx].score;
+}
+const scoreAtMaster = (cand, masterMs) =>
+  0.75 * windowScoreAt(cand, cand.startSec + (masterMs - cand.adjStartMs) / 1000) + 0.25 * cand.clipScore;
+
+/** Partition covered master timeline; best covering angle per interval. */
+export function partitionTimeline(cands) {
+  const usable = cands.filter((c) => c.usable);
+  if (!usable.length) return { shots: [], coveredSec: 0, spanSec: 0, gaps: [] };
+  const minStart = Math.min(...usable.map((c) => c.adjStartMs));
+  const maxEnd = Math.max(...usable.map((c) => c.adjEndMs));
+  const bounds = new Set([minStart, maxEnd]);
+  for (const c of usable) { bounds.add(c.adjStartMs); bounds.add(c.adjEndMs); }
+  for (let t = minStart + 1000; t < maxEnd; t += 1000) bounds.add(t); // 1 s score grid
+  const sorted = [...bounds].sort((a, b) => a - b);
+  const intervals = [];
+  const gaps = [];
+  let incumbent = null;
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const t0 = sorted[i], t1 = sorted[i + 1];
+    if (t1 - t0 < 1) continue;
+    const mid = (t0 + t1) / 2;
+    const covering = usable.filter((c) => mid >= c.adjStartMs && mid < c.adjEndMs);
+    if (!covering.length) { gaps.push({ startMs: t0, endMs: t1 }); incumbent = null; continue; }
+    let best = null, bestScore = -Infinity;
+    for (const c of covering) {
+      const s = scoreAtMaster(c, mid) + (c === incumbent ? 5 : 0); // hysteresis
+      if (s > bestScore) { bestScore = s; best = c; }
+    }
+    incumbent = best;
+    intervals.push({ cand: best, startMs: t0, endMs: t1 });
+  }
+  // Merge adjacent same-angle intervals into shots.
+  let shots = [];
+  for (const iv of intervals) {
+    const last = shots[shots.length - 1];
+    if (last && last.cand === iv.cand && last.endMs === iv.startMs) last.endMs = iv.endMs;
+    else shots.push({ ...iv });
+  }
+  // Absorb shots under MIN_SHOT_SEC into a covering neighbour when possible.
+  for (let guard = 0; guard < 200; guard++) {
+    let absorbed = false;
+    for (let idx = 0; idx < shots.length && shots.length > 1; idx++) {
+      const shot = shots[idx];
+      if ((shot.endMs - shot.startMs) / 1000 >= MIN_SHOT_SEC) continue;
+      const mid = (shot.startMs + shot.endMs) / 2;
+      const neighbours = [shots[idx - 1], shots[idx + 1]].filter(Boolean)
+        .filter((nb) => mid >= nb.cand.adjStartMs && mid < nb.cand.adjEndMs
+          && shot.startMs >= nb.cand.adjStartMs && shot.endMs <= nb.cand.adjEndMs);
+      if (!neighbours.length) continue; // only angle covering that moment: keep it
+      neighbours.sort((a, b) => scoreAtMaster(b.cand, mid) - scoreAtMaster(a.cand, mid));
+      shot.cand = neighbours[0].cand;
+      absorbed = true;
+      break;
+    }
+    if (!absorbed) break;
+    const merged = [];
+    for (const s of shots) {
+      const last = merged[merged.length - 1];
+      if (last && last.cand === s.cand && last.endMs === s.startMs) last.endMs = s.endMs;
+      else merged.push({ ...s });
+    }
+    if (merged.length === shots.length) break;
+    shots = merged;
+  }
+  // Merge contiguous gaps for reporting.
+  const mergedGaps = [];
+  for (const g of gaps) {
+    const last = mergedGaps[mergedGaps.length - 1];
+    if (last && last.endMs === g.startMs) last.endMs = g.endMs; else mergedGaps.push({ ...g });
+  }
+  const coveredSec = shots.reduce((s, x) => s + (x.endMs - x.startMs) / 1000, 0);
+  return { shots, coveredSec: round(coveredSec), spanSec: round((maxEnd - minStart) / 1000), gaps: mergedGaps, minStartMs: minStart, maxEndMs: maxEnd };
+}
+
+/* ------------------------------------------------------------- render */
+async function renderPartVideo(src, startSec, durSec, out) {
+  const vf = `scale=${FILM_W}:${FILM_H}:force_original_aspect_ratio=increase,crop=${FILM_W}:${FILM_H},fps=30,setsar=1,format=yuv420p`;
+  await ffmpeg(['-y', '-v', 'error', '-ss', String(startSec), '-i', src, '-t', String(durSec),
+    '-vf', vf, '-map', '0:v:0', '-an', '-c:v', 'libx264', '-preset', FILM_PRESET, '-crf', String(FILM_CRF),
+    '-threads', '2', '-g', '60', '-video_track_timescale', '30000', '-r', '30', out]);
+}
+
+async function renderPartAudio(src, cand, startSec, durSec, extSec, fadeEdges, out) {
+  const total = durSec + extSec * 2;
+  const wantStart = startSec - extSec;
+  const padLeft = Math.max(0, -wantStart);
+  const inStart = Math.max(0, wantStart);
+  const fades = fadeEdges
+    ? `,afade=t=in:st=0:d=${XFADE_SEC},afade=t=out:st=${Math.max(0, total - XFADE_SEC).toFixed(3)}:d=${XFADE_SEC}` : '';
+  const filter = `${padLeft > 0 ? `adelay=${Math.round(padLeft * 1000)}:all=1,` : ''}`
+    + `aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=0:${total.toFixed(3)},asetpts=N/SR/TB${fades}`;
+  if (cand.probe.hasAudio) {
+    await ffmpeg(['-y', '-v', 'error', '-ss', String(inStart), '-i', src, '-t', String(total - padLeft),
+      '-map', '0:a:0', '-af', filter, '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', out]);
+  } else {
+    await ffmpeg(['-y', '-v', 'error', '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+      '-t', String(total), '-af', filter, '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', out]);
+  }
+}
+
+/** Two-pass loudnorm; falls back to dynaudnorm + limiter. */
+async function loudnormAudio(mixed, out) {
+  let measured = null;
+  try {
+    const { stderr } = await exec('ffmpeg', ['-v', 'info', '-i', mixed,
+      '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json', '-f', 'null', '-'],
+      { maxBuffer: 4 * 1024 * 1024 }).catch((e) => ({ stderr: String(e.stderr ?? '') }));
+    const m = stderr.match(/\{\s*"input_i"[\s\S]*?\}/);
+    if (m) measured = JSON.parse(m[0]);
+  } catch { /* fall through */ }
+  const norm = measured && Number.isFinite(Number(measured.input_i)) && Number(measured.input_i) > -70
+    ? `loudnorm=I=-14:TP=-1.5:LRA=11:measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:measured_LRA=${measured.input_lra}:measured_thresh=${measured.input_thresh}:offset=${measured.target_offset}:linear=true`
+    : 'dynaudnorm=f=150:g=15:p=0.95';
+  await ffmpeg(['-y', '-v', 'error', '-i', mixed,
+    '-af', `${norm},alimiter=limit=0.95,aresample=48000`,
+    '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', out]);
+  return measured ? 'loudnorm-2pass' : 'dynaudnorm';
 }
 
 async function render(showId, plan, base) {
   const dir = join(DATA, safe(showId)); mkdirSync(dir, { recursive: true });
-  const parts = [];
-  for (const [i, s] of plan.segments.entries()) {
-    const src = clipPath(showId, s.clipId);
-    if (!existsSync(src)) throw new Error(`missing uploaded clip ${s.clipId}`);
-    const part = join(dir, `part${i}.mp4`);
-    const dur = Math.max(0.1, (s.endSec ?? 0) - (s.startSec ?? 0));
-    const W = process.env.FILM_WIDTH ?? 1080, H = process.env.FILM_HEIGHT ?? 1920;
-    const vf = `scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},fps=30,format=yuv420p`;
-    const args = ['-y', '-ss', String(s.startSec ?? 0), '-i', src];
-    if (await hasAudio(src)) args.push('-t', String(dur), '-vf', vf, '-map', '0:v:0', '-map', '0:a:0');
-    else args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000', '-t', String(dur), '-vf', vf, '-map', '0:v:0', '-map', '1:a:0');
-    args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-shortest', part);
-    await exec('ffmpeg', args, { maxBuffer: 64 * 1024 * 1024 });
-    parts.push(part);
+  const scratch = [];
+  try {
+    /* ---- candidates: probe + analyse each unique clip once ---- */
+    const clipInfo = new Map();
+    for (const s of plan.segments) {
+      if (!safe(s.clipId)) throw new Error('segment missing clipId');
+      if (!clipInfo.has(s.clipId)) {
+        const file = clipPath(showId, s.clipId);
+        if (!existsSync(file)) throw new Error(`missing uploaded clip ${s.clipId}`);
+        clipInfo.set(s.clipId, { file, ranges: [] });
+      }
+      clipInfo.get(s.clipId).ranges.push(s);
+    }
+    for (const [clipId, info] of clipInfo) {
+      info.probe = await probe(info.file).catch((e) => { throw new Error(`clip ${clipId} unusable: ${e.message}`); });
+      const starts = info.ranges.map((s) => Math.max(0, Number(s.startSec) || 0));
+      const ends = info.ranges.map((s) => {
+        const end = Number(s.endSec) > 0 ? Number(s.endSec) : (Number(s.durationSec) > 0 ? Number(s.durationSec) : info.probe.durationSec);
+        return Math.min(end, info.probe.durationSec || end);
+      });
+      info.analysisStartSec = Math.min(...starts);
+      info.analysisEndSec = Math.max(...ends);
+      if (info.analysisEndSec - info.analysisStartSec < 0.2) throw new Error(`clip ${clipId} has no usable range`);
+      const frames = await analyzeFrames(info.file, info.analysisStartSec, info.analysisEndSec);
+      if (!frames.length) throw new Error(`clip ${clipId} decoded no frames`);
+      info.audio = await analyzeAudio(info.file, info.analysisStartSec, info.analysisEndSec, info.probe.hasAudio);
+      info.windows = buildWindows(frames, info.audio, info.analysisStartSec, info.analysisEndSec);
+      const avg = (k) => round(mean(info.windows.map((w) => w[k])), 1);
+      info.breakdown = {
+        sharpness: avg('sharpness'), exposure: avg('exposure'), contrast: avg('contrast'),
+        saturation: avg('saturation'), stability: avg('stability'), audio: avg('audio'),
+        resolutionFps: resolutionFpsScore(info.probe),
+        blackFrac: round(mean(info.windows.map((w) => w.blackFrac))),
+        frozenWindows: info.windows.filter((w) => w.frozen).length,
+        audioRmsDb: round(mean(info.windows.map((w) => Math.max(-90, w.audioRmsDb))), 1),
+        clippingFrac: round(mean(info.windows.map((w) => w.clippingFrac)), 4),
+      };
+      const mediaScore = mean(info.windows.map((w) => w.score)) * 0.85 + info.breakdown.resolutionFps * 0.15;
+      info.mediaScore = round(mediaScore, 1);
+      info.meanLumaBlack = info.breakdown.blackFrac > 0.97;
+    }
+
+    /* ---- segment candidates on the nominal master timeline ---- */
+    const cands = [];
+    let seqCursorMs = null;
+    for (const s of plan.segments) {
+      const info = clipInfo.get(s.clipId);
+      const startSec = clamp(Number(s.startSec) || 0, 0, info.probe.durationSec);
+      let endSec = Number(s.endSec) > 0 ? Number(s.endSec)
+        : (Number(s.durationSec) > 0 ? startSec + Number(s.durationSec) : info.probe.durationSec);
+      endSec = clamp(endSec, startSec, info.probe.durationSec || endSec);
+      const durSec = endSec - startSec;
+      const captureMs = Number(s.timelineStartMs) > 0 ? Number(s.timelineStartMs)
+        : (Number(s.capturedAtMs) > 0 ? Number(s.capturedAtMs) : null);
+      let nominalStartMs;
+      if (captureMs != null) nominalStartMs = captureMs + startSec * 1000;
+      else {
+        // No timestamp: splice sequentially after everything placed so far.
+        if (seqCursorMs == null) {
+          const known = cands.map((c) => c.nominalStartMs + c.durSec * 1000);
+          seqCursorMs = known.length ? Math.max(...known) : 0;
+        }
+        nominalStartMs = seqCursorMs;
+      }
+      seqCursorMs = Math.max(seqCursorMs ?? -Infinity, nominalStartMs + durSec * 1000);
+      const appScoreRaw = Number(s.score);
+      const appScore = Number.isFinite(appScoreRaw) ? round(appScoreRaw <= 1 ? appScoreRaw * 100 : clamp(appScoreRaw, 0, 100), 1) : null;
+      const clipScore = round(appScore == null ? info.mediaScore : info.mediaScore * 0.85 + appScore * 0.15, 1);
+      const usable = durSec >= 0.3 && !info.meanLumaBlack;
+      cands.push({
+        clipId: s.clipId, file: info.file, probe: info.probe, windows: info.windows, audio: info.audio,
+        analysisStartSec: info.analysisStartSec, breakdown: info.breakdown,
+        startSec: round(startSec), endSec: round(endSec), durSec: round(durSec),
+        nominalStartMs: Math.round(nominalStartMs), hasTimestamp: captureMs != null,
+        appScore, clipScore, mediaScore: info.mediaScore, usable,
+        rejectedReason: usable ? null : (durSec < 0.3 ? 'segment shorter than 0.3s' : 'black video'),
+        syncOffsetMs: 0, syncConfidence: 0, syncMethod: 'timestamp',
+        adjStartMs: Math.round(nominalStartMs), adjEndMs: Math.round(nominalStartMs + durSec * 1000),
+      });
+    }
+    if (!cands.some((c) => c.usable)) {
+      throw new Error(`no usable clips (${cands.map((c) => `${c.clipId}: ${c.rejectedReason}`).join('; ')})`);
+    }
+
+    /* ---- audio sync refinement, propagated from the best anchor ---- */
+    const syncCache = new Map();
+    const correlateCached = (ref, cand) => {
+      const key = `${cands.indexOf(ref)}>${cands.indexOf(cand)}`;
+      if (!syncCache.has(key)) syncCache.set(key, correlateOffset(ref, cand));
+      return syncCache.get(key);
+    };
+    const anchor = cands.filter((c) => c.usable && c.hasTimestamp && !c.audio.silent)
+      .sort((a, b) => b.mediaScore * Math.sqrt(Math.min(b.durSec, 30)) - a.mediaScore * Math.sqrt(Math.min(a.durSec, 30)))[0];
+    if (anchor) {
+      anchor.syncMethod = 'anchor'; anchor.syncConfidence = 1;
+      const synced = new Set([anchor]);
+      for (let guard = 0; guard < cands.length; guard++) {
+        let bestPair = null;
+        for (const cand of cands) {
+          if (synced.has(cand) || !cand.usable || !cand.hasTimestamp || cand.audio.silent) continue;
+          for (const ref of synced) {
+            const res = correlateCached(ref, cand);
+            if (res && (!bestPair || res.confidence > bestPair.res.confidence)) bestPair = { cand, ref, res };
+          }
+        }
+        if (!bestPair || !bestPair.res.confident) {
+          // Record best observed confidence for the rest, keep timestamps.
+          for (const cand of cands) {
+            if (synced.has(cand) || !cand.hasTimestamp) continue;
+            let obs = 0;
+            for (const ref of synced) obs = Math.max(obs, correlateCached(ref, cand)?.confidence ?? 0);
+            cand.syncConfidence = obs; cand.syncMethod = 'timestamp';
+          }
+          break;
+        }
+        const { cand, res } = bestPair;
+        cand.syncOffsetMs = res.deltaMs;
+        cand.syncConfidence = res.confidence;
+        cand.syncMethod = 'audio-xcorr';
+        cand.adjStartMs = cand.nominalStartMs + res.deltaMs;
+        cand.adjEndMs = cand.adjStartMs + Math.round(cand.durSec * 1000);
+        synced.add(cand);
+      }
+      // If the anchor's own clock was the outlier, every synced clip inherits
+      // its error; with >=3 synced angles the median correction is the
+      // consensus, so re-centre the master timeline on it.
+      const syncedUsable = cands.filter((c) => c.usable && (c.syncMethod === 'anchor' || c.syncMethod === 'audio-xcorr'));
+      if (syncedUsable.length >= 3) {
+        const offsets = syncedUsable.map((c) => c.syncOffsetMs).sort((a, b) => a - b);
+        const median = offsets[Math.floor(offsets.length / 2)];
+        if (Math.abs(median) >= 50) {
+          for (const c of syncedUsable) {
+            c.syncOffsetMs -= median; c.adjStartMs -= median; c.adjEndMs -= median;
+          }
+        }
+      }
+    }
+
+    /* ---- partition + edge trims ---- */
+    const { shots, coveredSec, spanSec, gaps, minStartMs } = partitionTimeline(cands);
+    if (!shots.length) throw new Error('no covered timeline to render');
+    const chosen = shots.map((shot, i) => {
+      let { startMs, endMs } = shot;
+      // Trim camera-handling edges at the film head/tail only — interior
+      // angle cuts and gap splices stay sync-exact, so film duration is
+      // covered timeline minus at most 0.3 s.
+      if (i === 0 && (endMs - startMs) / 1000 > EDGE_TRIM_SEC * 4) startMs += EDGE_TRIM_SEC * 1000;
+      if (i === shots.length - 1 && (endMs - startMs) / 1000 > EDGE_TRIM_SEC * 4) endMs -= EDGE_TRIM_SEC * 1000;
+      const cand = shot.cand;
+      const sourceStartSec = cand.startSec + (startMs - cand.adjStartMs) / 1000;
+      const sourceEndSec = cand.startSec + (endMs - cand.adjStartMs) / 1000;
+      const mid = (startMs + endMs) / 2;
+      return {
+        clipId: cand.clipId, cand, timelineStartMs: Math.round(startMs), timelineEndMs: Math.round(endMs),
+        sourceStartSec: round(sourceStartSec), sourceEndSec: round(sourceEndSec),
+        durationSec: round((endMs - startMs) / 1000),
+        score: round(scoreAtMaster(cand, mid), 1), syncOffsetMs: cand.syncOffsetMs,
+      };
+    }).filter((s) => s.durationSec >= 0.1);
+    if (!chosen.length) throw new Error('no shots survived trimming');
+    const totalDurSec = round(chosen.reduce((s, x) => s + x.durationSec, 0));
+
+    /* ---- render parts sequentially (bounded memory) ---- */
+    const useXfade = chosen.length > 1 && chosen.length <= 24;
+    const videoParts = [], audioParts = [];
+    for (const [i, shot] of chosen.entries()) {
+      const vPart = join(dir, `vpart${i}.mp4`), aPart = join(dir, `apart${i}.m4a`);
+      scratch.push(vPart, aPart);
+      await renderPartVideo(shot.cand.file, shot.sourceStartSec, shot.durationSec, vPart);
+      await renderPartAudio(shot.cand.file, shot.cand, shot.sourceStartSec, shot.durationSec,
+        useXfade ? XFADE_SEC / 2 : 0, !useXfade && chosen.length > 1, aPart);
+      videoParts.push(vPart); audioParts.push(aPart);
+    }
+    const vList = join(dir, 'vlist.txt'); scratch.push(vList);
+    writeFileSync(vList, videoParts.map((p) => `file '${p}'`).join('\n'));
+    const videoOnly = join(dir, 'video-only.mp4'); scratch.push(videoOnly);
+    await ffmpeg(['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', vList, '-map', '0:v:0', '-c', 'copy', videoOnly]);
+
+    const mixed = join(dir, 'mixed.m4a'); scratch.push(mixed);
+    if (useXfade) {
+      const inputs = audioParts.flatMap((p) => ['-i', p]);
+      let graph = '', prev = '0:a';
+      for (let i = 1; i < audioParts.length; i++) {
+        const out = i === audioParts.length - 1 ? 'ax' : `a${i}`;
+        graph += `[${prev}][${i}:a]acrossfade=d=${XFADE_SEC}:c1=tri:c2=tri[${out}];`;
+        prev = out;
+      }
+      graph += `[ax]atrim=start=${XFADE_SEC / 2}:duration=${totalDurSec},asetpts=N/SR/TB,apad,atrim=0:${totalDurSec}[aout]`;
+      await ffmpeg(['-y', '-v', 'error', ...inputs, '-filter_complex', graph, '-map', '[aout]',
+        '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', mixed]);
+    } else if (audioParts.length === 1) {
+      await ffmpeg(['-y', '-v', 'error', '-i', audioParts[0], '-af', `apad,atrim=0:${totalDurSec}`,
+        '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', mixed]);
+    } else {
+      const aList = join(dir, 'alist.txt'); scratch.push(aList);
+      writeFileSync(aList, audioParts.map((p) => `file '${p}'`).join('\n'));
+      await ffmpeg(['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', aList, '-map', '0:a:0', '-c', 'copy', mixed]);
+    }
+    const finalAudio = join(dir, 'final-audio.m4a'); scratch.push(finalAudio);
+    const audioProcessing = await loudnormAudio(mixed, finalAudio);
+    await ffmpeg(['-y', '-v', 'error', '-i', videoOnly, '-i', finalAudio,
+      '-map', '0:v:0', '-map', '1:a:0', '-t', String(totalDurSec), '-c', 'copy',
+      '-movflags', '+faststart', filmPath(showId)]);
+
+    const fmt = JSON.parse((await exec('ffprobe', ['-v', 'error', '-show_entries', 'format=duration,size', '-of', 'json', filmPath(showId)])).stdout).format;
+    const analysis = {
+      pipelineVersion: PIPELINE_VERSION,
+      masterTimelineStartMs: minStartMs, coveredDurationSec: coveredSec, masterSpanSec: spanSec,
+      gapCount: gaps.length, totalGapSec: round(gaps.reduce((s, g) => s + (g.endMs - g.startMs) / 1000, 0)),
+      gaps: gaps.map((g) => ({ startMs: g.startMs, endMs: g.endMs, durationSec: round((g.endMs - g.startMs) / 1000) })),
+      audioCrossfadeSec: useXfade ? XFADE_SEC : 0, audioProcessing,
+      clips: cands.map((c) => ({
+        clipId: c.clipId, usable: c.usable, rejectedReason: c.rejectedReason,
+        probe: c.probe, score: c.clipScore, appScore: c.appScore, scoreBreakdown: c.breakdown,
+        sourceStartSec: c.startSec, sourceEndSec: c.endSec,
+        nominalTimelineStartMs: c.nominalStartMs, adjustedTimelineStartMs: c.adjStartMs,
+        syncOffsetMs: c.syncOffsetMs, syncConfidence: c.syncConfidence, syncMethod: c.syncMethod,
+        windows: c.windows.length > 1800
+          ? c.windows.filter((_, i) => i % Math.ceil(c.windows.length / 1800) === 0) : c.windows,
+      })),
+    };
+    return {
+      stage: 'ready', showId, artist: plan.artist, cut: plan.cut ?? 'directors',
+      pipelineVersion: PIPELINE_VERSION,
+      fanAngles: new Set(chosen.map((s) => s.clipId)).size,
+      clipIds: [...new Set(plan.segments.map((s) => s.clipId))],
+      filmUrl: `${base}/films/${safe(showId)}.mp4`,
+      durationSec: round(Number(fmt.duration)), sizeBytes: Number(fmt.size),
+      coveredDurationSec: coveredSec, masterSpanSec: spanSec,
+      width: FILM_W, height: FILM_H, fps: 30,
+      chosenSegments: chosen.map(({ cand, ...rest }) => rest),
+      analysis, renderedAt: new Date().toISOString(),
+    };
+  } finally {
+    for (const f of scratch) { try { rmSync(f, { force: true }); } catch { /* scratch */ } }
   }
-  const list = join(dir, 'list.txt');
-  writeFileSync(list, parts.map((p) => `file '${p}'`).join('\n'));
-  await exec('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', filmPath(showId)], { maxBuffer: 64 * 1024 * 1024 });
-  const { stdout } = await exec('ffprobe', ['-v', 'error', '-show_entries', 'format=duration,size', '-of', 'json', filmPath(showId)]);
-  const fmt = JSON.parse(stdout).format;
-  return { stage: 'ready', showId, artist: plan.artist, cut: plan.cut ?? 'directors', fanAngles: plan.segments.length,
-    clipIds: plan.segments.map((s) => s.clipId), filmUrl: `${base}/films/${safe(showId)}.mp4`,
-    durationSec: Number(fmt.duration), sizeBytes: Number(fmt.size), renderedAt: new Date().toISOString() };
 }
 
-createServer((req, res) => {
-  const url = new URL(req.url, 'http://x');
-  const base = `${req.headers['x-forwarded-proto'] ?? 'http'}://${req.headers.host}`;
-  const seg = url.pathname.split('/').filter(Boolean);
-  if (req.method === 'GET' && url.pathname === '/health') return json(res, 200, { ok: true, service: 'concertit-film-pipeline' });
-  if (req.method === 'PUT' && seg[0] === 'jobs' && seg[2] === 'clips' && seg.length === 4) {
-    const dest = clipPath(seg[1], seg[3]); mkdirSync(join(DATA, safe(seg[1])), { recursive: true });
-    let bytes = 0; const out = createWriteStream(dest);
-    req.on('data', (c) => { bytes += c.length; if (bytes > MAX_CLIP_BYTES) req.destroy(); });
-    req.pipe(out);
-    out.on('finish', () => json(res, 200, { ok: true, clipId: seg[3], bytes }));
-    out.on('error', (e) => json(res, 500, { error: String(e) }));
-    return;
-  }
-  if (req.method === 'POST' && url.pathname === '/render') {
-    let body = ''; req.on('data', (c) => body += c); req.on('end', async () => {
-      try {
-        const plan = JSON.parse(body);
-        if (!plan.showId || !Array.isArray(plan.segments) || !plan.segments.length) return json(res, 422, { error: 'showId + segments required' });
-        const hash = createHash('sha256').update(JSON.stringify(plan.segments.map((s) => s.clipId))).digest('hex').slice(0, 16);
-        const existing = loadMeta(plan.showId);
-        if (existing?.stage === 'ready' && existing.hash === hash && existsSync(filmPath(plan.showId)))
-          return json(res, 200, { ...existing, filmUrl: `${base}/films/${safe(plan.showId)}.mp4` });
-        if (existing?.stage === 'splicing' && existing.hash === hash) return json(res, 202, existing);
-        const job = { stage: 'splicing', showId: plan.showId, hash, fanAngles: plan.segments.length, startedAt: new Date().toISOString() };
-        saveMeta(plan.showId, job); json(res, 202, job);
-        render(plan.showId, plan, base)
-          .then((done) => saveMeta(plan.showId, { ...done, hash }))
-          .catch((e) => saveMeta(plan.showId, { stage: 'failed', showId: plan.showId, hash, error: String(e.message ?? e) }));
-      } catch (e) { json(res, 422, { error: String(e.message ?? e) }); }
-    });
-    return;
-  }
-  if (req.method === 'GET' && seg[0] === 'jobs' && seg.length === 2) {
-    const m = loadMeta(seg[1]); if (!m) return json(res, 404, { stage: 'unknown' });
-    return json(res, 200, m.stage === 'ready' ? { ...m, filmUrl: `${base}/films/${safe(seg[1])}.mp4` } : m);
-  }
-  if (req.method === 'GET' && seg[0] === 'films' && seg.length === 2) {
-    const file = filmPath(seg[1].replace(/\.mp4$/, ''));
-    if (!existsSync(file)) { res.writeHead(404).end(); return; }
-    const size = statSync(file).size; const range = req.headers.range;
-    if (range) {
-      const [a, b] = range.replace('bytes=', '').split('-');
-      const start = Number(a) || 0; const end = b ? Math.min(Number(b), size - 1) : size - 1;
-      res.writeHead(206, { 'Content-Type': 'video/mp4', 'Content-Range': `bytes ${start}-${end}/${size}`, 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1 });
-      createReadStream(file, { start, end }).pipe(res);
-    } else {
-      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Content-Length': size });
-      createReadStream(file).pipe(res);
+/** Idempotency: version + full plan incl. timeline metadata + clip sizes. */
+function planHash(showId, plan) {
+  const segments = plan.segments.map((s) => {
+    let size = 0; try { size = statSync(clipPath(showId, s.clipId)).size; } catch { /* missing: render will fail */ }
+    return {
+      clipId: s.clipId, startSec: s.startSec ?? null, endSec: s.endSec ?? null,
+      score: s.score ?? null, timelineStartMs: s.timelineStartMs ?? null,
+      capturedAtMs: s.capturedAtMs ?? null, durationSec: s.durationSec ?? null, clipBytes: size,
+    };
+  });
+  return createHash('sha256').update(JSON.stringify({
+    v: PIPELINE_VERSION, artist: plan.artist ?? null, cut: plan.cut ?? 'directors',
+    w: FILM_W, h: FILM_H, crf: FILM_CRF, segments,
+  })).digest('hex').slice(0, 24);
+}
+
+const activeRenders = new Map(); // showId -> hash, this process only
+
+export function createFilmServer() {
+  return createServer((req, res) => {
+    const url = new URL(req.url, 'http://x');
+    const base = `${req.headers['x-forwarded-proto'] ?? 'http'}://${req.headers.host}`;
+    const seg = url.pathname.split('/').filter(Boolean);
+    if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,PUT,POST', 'Access-Control-Allow-Headers': 'Content-Type,Range' }).end(); return; }
+    if (req.method === 'GET' && url.pathname === '/health')
+      return json(res, 200, { ok: true, service: 'concertit-film-pipeline', pipelineVersion: PIPELINE_VERSION, width: FILM_W, height: FILM_H });
+    if (req.method === 'PUT' && seg[0] === 'jobs' && seg[2] === 'clips' && seg.length === 4) {
+      if (!safe(seg[1]) || !safe(seg[3])) return json(res, 422, { error: 'invalid show/clip id' });
+      const dest = clipPath(seg[1], seg[3]); mkdirSync(join(DATA, safe(seg[1])), { recursive: true });
+      let bytes = 0; const out = createWriteStream(dest);
+      req.on('data', (c) => { bytes += c.length; if (bytes > MAX_CLIP_BYTES) req.destroy(); });
+      req.pipe(out);
+      out.on('finish', () => json(res, 200, { ok: true, clipId: seg[3], bytes }));
+      out.on('error', (e) => json(res, 500, { error: String(e) }));
+      return;
     }
-    return;
-  }
-  res.writeHead(404).end();
-}).listen(PORT, () => console.log(`concertit film-pipeline on :${PORT}, data ${DATA}`));
+    if (req.method === 'POST' && url.pathname === '/render') {
+      let body = ''; req.on('data', (c) => { body += c; if (body.length > 2 * 1024 * 1024) req.destroy(); });
+      req.on('end', async () => {
+        try {
+          const plan = JSON.parse(body);
+          if (!safe(plan.showId) || !Array.isArray(plan.segments) || !plan.segments.length)
+            return json(res, 422, { error: 'showId + segments required' });
+          const hash = planHash(plan.showId, plan);
+          const existing = loadMeta(plan.showId);
+          if (existing?.stage === 'ready' && existing.hash === hash && existsSync(filmPath(plan.showId)))
+            return json(res, 200, { ...existing, filmUrl: `${base}/films/${safe(plan.showId)}.mp4` });
+          // A 'splicing' meta with no live render in this process is stale
+          // (host spun down mid-render): fall through and re-render.
+          if (activeRenders.has(plan.showId)) return json(res, 202, existing?.stage === 'splicing' ? existing
+            : { stage: 'splicing', showId: plan.showId, hash: activeRenders.get(plan.showId) });
+          const job = { stage: 'splicing', showId: plan.showId, hash, pipelineVersion: PIPELINE_VERSION, fanAngles: plan.segments.length, startedAt: new Date().toISOString() };
+          saveMeta(plan.showId, job); json(res, 202, job);
+          activeRenders.set(plan.showId, hash);
+          render(plan.showId, plan, base)
+            .then((done) => saveMeta(plan.showId, { ...done, hash }))
+            .catch((e) => saveMeta(plan.showId, { stage: 'failed', showId: plan.showId, hash, pipelineVersion: PIPELINE_VERSION, error: String(e.message ?? e) }))
+            .finally(() => activeRenders.delete(plan.showId));
+        } catch (e) { json(res, 422, { error: String(e.message ?? e) }); }
+      });
+      return;
+    }
+    if (req.method === 'GET' && seg[0] === 'jobs' && seg.length === 2) {
+      const m = loadMeta(seg[1]); if (!m) return json(res, 404, { stage: 'unknown' });
+      return json(res, 200, m.stage === 'ready' ? { ...m, filmUrl: `${base}/films/${safe(seg[1])}.mp4` } : m);
+    }
+    if (req.method === 'GET' && seg[0] === 'films' && seg.length === 2) {
+      const file = filmPath(seg[1].replace(/\.mp4$/, ''));
+      if (!existsSync(file)) { res.writeHead(404).end(); return; }
+      const size = statSync(file).size; const range = req.headers.range;
+      if (range) {
+        const [a, b] = range.replace('bytes=', '').split('-');
+        const start = Number(a) || 0; const end = b ? Math.min(Number(b), size - 1) : size - 1;
+        res.writeHead(206, { 'Content-Type': 'video/mp4', 'Content-Range': `bytes ${start}-${end}/${size}`, 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1 });
+        createReadStream(file, { start, end }).pipe(res);
+      } else {
+        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Content-Length': size });
+        createReadStream(file).pipe(res);
+      }
+      return;
+    }
+    res.writeHead(404).end();
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  createFilmServer().listen(PORT, () => console.log(`concertit film-pipeline ${PIPELINE_VERSION} on :${PORT}, data ${DATA}, ${FILM_W}x${FILM_H}`));
+}

@@ -8,13 +8,34 @@ The final splice is always automatic — never a manual one-off edit.
    only, AI-scores them (subject/stability/audio/duration), collapses
    near-duplicate moments, caps the demo film at the best 6 angles
    (Mario Show: 6 of ~50 uploads), builds the Director's Cut edit plan.
-3. App POSTs the plan to `EXPO_PUBLIC_FILM_PIPELINE_URL/render`.
-4. This worker (`render.mjs`, ffmpeg) normalizes every angle to portrait
-   1080×1920/30fps/AAC and splices them in timeline order into one MP4 +
-   manifest. Verified Dec 14, 2026 on 6 generated clips → 12.0s film.
+3. App POSTs the plan to `EXPO_PUBLIC_FILM_PIPELINE_URL/render`. Segments:
+   `{clipId, startSec, endSec, score, timelineStartMs, capturedAtMs,
+   durationSec}` where **`timelineStartMs` is the epoch ms of source time 0**
+   (capture start), so a segment's master start is
+   `timelineStartMs + startSec*1000` (`capturedAtMs` = fallback capture start).
+4. This worker (`server.mjs`, ffmpeg) builds the film professionally:
+   - **Best-shot scoring from the actual media** per clip and per ~1s window:
+     sampled-frame sharpness (Laplacian variance), exposure, contrast,
+     saturation, motion/stability, black/frozen rejection, audio
+     RMS/clipping/silence, resolution/fps (app `score` is only a 15% prior).
+   - **Audio sync refinement**: 100Hz mono onset-envelope cross-correlation
+     vs the best anchor angle, ±3s around the timestamp prediction, applied
+     only on a confident peak; `syncOffsetMs`/`syncConfidence` per clip.
+   - **Master-timeline partition**: overlapping angles never replay a moment;
+     best covering angle per interval (1s grid + angle boundaries, incumbent
+     hysteresis), adjacent wins merged, shots <2.5s absorbed by a covering
+     neighbour, gaps spliced out (film = covered moments, no black gaps).
+   - **Render**: portrait `FILM_WIDTH`×`FILM_HEIGHT` (default 720×1280),
+     30fps H.264 crf21 veryfast, AAC 48k, 80ms audio crossfades at cuts,
+     two-pass loudnorm (-14 LUFS) + limiter, 0.15s film head/tail trim,
+     faststart, sequential ffmpeg (512MB-safe). <1 usable clip fails the job;
+     never a placeholder.
+   - Job JSON exposes `analysis` (per-clip probe, score breakdown, windows,
+     sync) and `chosenSegments` (timeline/source ranges + score). Idempotency
+     hash includes pipeline version + full timeline metadata + clip sizes, so
+     old cached films re-render after a pipeline upgrade.
 5. Job state persists on-device; My Shows (Past) shows fan-angle count +
-   film stage, then the finished film player when `ready`. Idempotent:
-   a ready film re-renders only if the selected angles change.
+   film stage, then the finished film player when `ready`.
 
 ## Remaining to go live
 - Host this worker + clip upload storage, set
@@ -32,6 +53,15 @@ The final splice is always automatic — never a manual one-off edit.
   landscape, one silent) uploaded over HTTP → ready in ~5s → 12.02s film,
   1080x1920/30 H.264 + AAC 48k, segment order frame-checked, Range 206,
   repeat render returned cached ready job.
+- Sync/best-shot verified Dec 14 (pipeline `2.0.0-sync-bestshot`): synthetic
+  sharp (master 0–8s) + blurred (true 2–10s, clock +700ms wrong) + black
+  (4–12s) + shaky (1–9s) angles sharing one audio pattern over HTTP →
+  9.73s film (10s covered − 0.3s edge trim, not the 32s sum), sharp won the
+  overlap, blurred only its unique tail, sync offset recovered exactly
+  −700ms (confidence 0.96), black rejected, shaky stability penalised;
+  sequential clips with a 2s gap → 5.73s film with the gap recorded;
+  timeline-metadata change busts the cache and re-syncs; missing/black-only
+  jobs fail. Output 720×1280/30 H.264 + AAC 48k, faststart, Range 206.
 - Existing accounts cannot host this: Expo EAS Hosting = Cloudflare Workers
   (no fs/ffmpeg), Netlify site is manual-zip static (functions: 6MB payload,
   no deploy access here), Vercel/Cloudflare not connected, GitHub Actions has
