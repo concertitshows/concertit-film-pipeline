@@ -71,3 +71,21 @@ The final splice is always automatic — never a manual one-off edit.
   Needs: free Render account (concertitshows@gmail.com) + repo/image source,
   then set EXPO_PUBLIC_FILM_PIPELINE_URL in EAS preview env and rebuild APK.
   Production: paid container + object storage (R2/S3) before pilot scale.
+
+## Backend-first film (v3.0.0, Diego Dec 14)
+Rendering triggers on upload-complete/finalize in the background, never by
+opening My Shows. Tap = `GET /shows/:showId/film`
+`{status:none|pending|running|ready|failed, filmUrl, jobHash, clipCount, clipIds, durationSec}`
+and play `filmUrl` (Range/206; same URL for Download/Share/Email).
+`POST /shows/:showId/finalize {artist,cut,segments}` is idempotent on
+jobHash = show + sorted segments (clip ids + clip bytes + timeline) +
+render version: same clip set returns the stored film, no re-render.
+`POST /shows/:showId/film/retry` re-renders only failed/changed (stored
+plan reused when body empty). Film file is hash-versioned
+`/films/:showId/:jobHash.mp4`.
+LIMIT: free Render disk is ephemeral — clips/film/metadata survive only
+until spin-down/redeploy/restart; after that status reports failed and
+the app re-uploads missing clips + re-finalizes once in background.
+Durable object storage (e.g. Cloudflare R2) is the next step and needs
+Diego's itemized yes before any signup/spend. Never store user films in
+the public GitHub repo.

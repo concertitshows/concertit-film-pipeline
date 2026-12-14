@@ -46,7 +46,7 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const exec = promisify(execFile);
-export const PIPELINE_VERSION = '2.1.0-sync-bestshot-unlimited'; // no duration/angle caps; clip-status resume
+export const PIPELINE_VERSION = '3.0.0-backend-first'; // render once on finalize, tap plays stored film URL
 const PORT = Number(process.env.PORT ?? 8787);
 const DATA = process.env.DATA_DIR ?? join(process.cwd(), 'data');
 const MAX_CLIP_BYTES = 2 * 1024 * 1024 * 1024;
@@ -64,7 +64,8 @@ const ENVELOPE_HZ = 100; // 10 ms onset-envelope hop
 mkdirSync(DATA, { recursive: true });
 const safe = (s) => String(s ?? '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
 const clipPath = (show, clip) => join(DATA, safe(show), `${safe(clip)}.mp4`);
-const filmPath = (show) => join(DATA, safe(show), 'directors-cut.mp4');
+const filmPath = (show, hash) => join(DATA, safe(show), hash ? `directors-cut-${safe(hash)}.mp4` : 'directors-cut.mp4');
+const filmFileOf = (show, meta) => meta?.filmFile ? join(DATA, safe(show), safe(meta.filmFile)+'.mp4') : filmPath(show, meta?.hash);
 const metaPath = (show) => join(DATA, safe(show), 'job.json');
 const jobs = new Map();
 
@@ -460,7 +461,7 @@ async function loudnormAudio(mixed, out) {
   return measured ? 'loudnorm-2pass' : 'dynaudnorm';
 }
 
-async function render(showId, plan, base) {
+async function render(showId, plan, base, hash) {
   const dir = join(DATA, safe(showId)); mkdirSync(dir, { recursive: true });
   const scratch = [];
   try {
@@ -664,9 +665,9 @@ async function render(showId, plan, base) {
     const audioProcessing = await loudnormAudio(mixed, finalAudio);
     await ffmpeg(['-y', '-v', 'error', '-i', videoOnly, '-i', finalAudio,
       '-map', '0:v:0', '-map', '1:a:0', '-t', String(totalDurSec), '-c', 'copy',
-      '-movflags', '+faststart', filmPath(showId)]);
+      '-movflags', '+faststart', filmPath(showId, hash)]);
 
-    const fmt = JSON.parse((await exec('ffprobe', ['-v', 'error', '-show_entries', 'format=duration,size', '-of', 'json', filmPath(showId)])).stdout).format;
+    const fmt = JSON.parse((await exec('ffprobe', ['-v', 'error', '-show_entries', 'format=duration,size', '-of', 'json', filmPath(showId, hash)])).stdout).format;
     const analysis = {
       pipelineVersion: PIPELINE_VERSION,
       masterTimelineStartMs: minStartMs, coveredDurationSec: coveredSec, masterSpanSec: spanSec,
@@ -688,7 +689,7 @@ async function render(showId, plan, base) {
       pipelineVersion: PIPELINE_VERSION,
       fanAngles: new Set(chosen.map((s) => s.clipId)).size,
       clipIds: [...new Set(plan.segments.map((s) => s.clipId))],
-      filmUrl: `${base}/films/${safe(showId)}.mp4`,
+      filmUrl: `${base}/films/${safe(showId)}/${safe(hash)}.mp4`, filmFile: `directors-cut-${safe(hash)}`, jobHash: hash, status: 'ready', clipCount: new Set(plan.segments.map((x) => x.clipId)).size,
       durationSec: round(Number(fmt.duration)), sizeBytes: Number(fmt.size),
       coveredDurationSec: coveredSec, masterSpanSec: spanSec,
       width: FILM_W, height: FILM_H, fps: 30,
@@ -702,7 +703,7 @@ async function render(showId, plan, base) {
 
 /** Idempotency: version + full plan incl. timeline metadata + clip sizes. */
 function planHash(showId, plan) {
-  const segments = plan.segments.map((s) => {
+  const segments = [...plan.segments].sort((a,b)=>String(a.clipId).localeCompare(String(b.clipId))).map((s) => {
     let size = 0; try { size = statSync(clipPath(showId, s.clipId)).size; } catch { /* missing: render will fail */ }
     return {
       clipId: s.clipId, startSec: s.startSec ?? null, endSec: s.endSec ?? null,
@@ -717,6 +718,50 @@ function planHash(showId, plan) {
 }
 
 const activeRenders = new Map(); // showId -> hash, this process only
+
+
+/** Backend-first (Diego Dec 14): rendering is triggered by upload-complete/
+ *  finalize in the background, NEVER by opening My Shows. Tap = GET
+ *  /shows/:id/film and play filmUrl. Idempotent on jobHash (show + sorted
+ *  segments incl. clip bytes + render version): same clip set returns the
+ *  stored film, no re-render, no re-upload. */
+function filmStatus(showId, base) {
+  const m = loadMeta(showId);
+  if (!m) return { status: 'none', showId, filmUrl: null, jobHash: null, clipCount: 0, durationSec: null };
+  const file = filmFileOf(showId, m);
+  const clipCount = m.clipCount ?? m.clipIds?.length ?? m.fanAngles ?? 0;
+  if (m.stage === 'ready' && existsSync(file)) return {
+    status: 'ready', showId, filmUrl: `${base}/films/${safe(showId)}/${safe(m.hash)}.mp4`,
+    jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: m.durationSec ?? null,
+    sizeBytes: m.sizeBytes ?? null, renderedAt: m.renderedAt ?? null, pipelineVersion: m.pipelineVersion ?? PIPELINE_VERSION };
+  if (m.stage === 'ready') return { status: 'failed', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount,
+    clipIds: m.clipIds ?? [], durationSec: null, error: 'stored film missing after server restart (ephemeral disk); retry re-renders from uploaded clips if present' };
+  if (m.stage === 'splicing') {
+    if (activeRenders.has(showId)) return { status: 'running', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: null };
+    return { status: 'failed', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: null,
+      error: 'render interrupted by server restart; retry resumes' };
+  }
+  if (m.stage === 'failed') return { status: 'failed', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: null, error: m.error ?? 'render failed' };
+  return { status: 'pending', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: null };
+}
+function startRender(showId, plan, base, res, { retryOnly = false } = {}) {
+  const hash = planHash(showId, plan);
+  const existing = loadMeta(showId);
+  const clipIds = [...new Set(plan.segments.map((x) => x.clipId))];
+  if (existing?.stage === 'ready' && existing.hash === hash && existsSync(filmFileOf(showId, existing)))
+    return json(res, 200, filmStatus(showId, base)); // same clip set: stored film, NO re-render
+  if (activeRenders.has(showId)) return json(res, 202, filmStatus(showId, base));
+  if (retryOnly && existing?.stage === 'ready' && existing.hash === hash)
+    return json(res, 200, filmStatus(showId, base));
+  const job = { stage: 'splicing', status: 'running', showId, hash, jobHash: hash, pipelineVersion: PIPELINE_VERSION,
+    fanAngles: clipIds.length, clipCount: clipIds.length, clipIds, plan, startedAt: new Date().toISOString() };
+  saveMeta(showId, job); activeRenders.set(showId, hash); json(res, 202, filmStatus(showId, base));
+  render(showId, plan, base, hash)
+    .then((done) => saveMeta(showId, { ...done, hash, jobHash: hash, plan }))
+    .catch((e) => saveMeta(showId, { stage: 'failed', status: 'failed', showId, hash, jobHash: hash, pipelineVersion: PIPELINE_VERSION, clipCount: clipIds.length, clipIds, plan, error: String(e.message ?? e) }))
+    .finally(() => activeRenders.delete(showId));
+}
+const readJsonBody = (req, cb) => { let body=''; req.on('data',(c)=>{body+=c; if(body.length>2*1024*1024) req.destroy();}); req.on('end',()=>cb(body)); };
 
 export function createFilmServer() {
   return createServer((req, res) => {
@@ -742,38 +787,46 @@ export function createFilmServer() {
       out.on('error', (e) => json(res, 500, { error: String(e) }));
       return;
     }
-    if (req.method === 'POST' && url.pathname === '/render') {
-      let body = ''; req.on('data', (c) => { body += c; if (body.length > 2 * 1024 * 1024) req.destroy(); });
-      req.on('end', async () => {
-        try {
-          const plan = JSON.parse(body);
-          if (!safe(plan.showId) || !Array.isArray(plan.segments) || !plan.segments.length)
-            return json(res, 422, { error: 'showId + segments required' });
-          const hash = planHash(plan.showId, plan);
-          const existing = loadMeta(plan.showId);
-          if (existing?.stage === 'ready' && existing.hash === hash && existsSync(filmPath(plan.showId)))
-            return json(res, 200, { ...existing, filmUrl: `${base}/films/${safe(plan.showId)}.mp4` });
-          // A 'splicing' meta with no live render in this process is stale
-          // (host spun down mid-render): fall through and re-render.
-          if (activeRenders.has(plan.showId)) return json(res, 202, existing?.stage === 'splicing' ? existing
-            : { stage: 'splicing', showId: plan.showId, hash: activeRenders.get(plan.showId) });
-          const job = { stage: 'splicing', showId: plan.showId, hash, pipelineVersion: PIPELINE_VERSION, fanAngles: plan.segments.length, startedAt: new Date().toISOString() };
-          saveMeta(plan.showId, job); json(res, 202, job);
-          activeRenders.set(plan.showId, hash);
-          render(plan.showId, plan, base)
-            .then((done) => saveMeta(plan.showId, { ...done, hash }))
-            .catch((e) => saveMeta(plan.showId, { stage: 'failed', showId: plan.showId, hash, pipelineVersion: PIPELINE_VERSION, error: String(e.message ?? e) }))
-            .finally(() => activeRenders.delete(plan.showId));
-        } catch (e) { json(res, 422, { error: String(e.message ?? e) }); }
-      });
+    if (req.method === 'GET' && seg[0] === 'shows' && seg[2] === 'film' && seg.length === 3) {
+      return json(res, 200, filmStatus(seg[1], base)); // tap-to-play: read only, never renders
+    }
+    if (req.method === 'POST' && seg[0] === 'shows' && seg.length === 3 && seg[2] === 'finalize') {
+      readJsonBody(req, (body) => { try {
+        const plan = JSON.parse(body || '{}'); plan.showId = seg[1];
+        if (!safe(plan.showId) || !Array.isArray(plan.segments) || !plan.segments.length)
+          return json(res, 422, { error: 'segments required' });
+        startRender(plan.showId, plan, base, res);
+      } catch (e) { json(res, 422, { error: String(e.message ?? e) }); } });
+      return;
+    }
+    if (req.method === 'POST' && seg[0] === 'shows' && seg.length === 4 && seg[2] === 'film' && seg[3] === 'retry') {
+      readJsonBody(req, (body) => { try {
+        let plan = body ? JSON.parse(body) : {};
+        if (!Array.isArray(plan.segments) || !plan.segments.length) plan = loadMeta(seg[1])?.plan ?? {};
+        plan.showId = seg[1];
+        if (!Array.isArray(plan.segments) || !plan.segments.length)
+          return json(res, 422, { error: 'no stored plan to retry; finalize with segments' });
+        startRender(seg[1], plan, base, res, { retryOnly: true });
+      } catch (e) { json(res, 422, { error: String(e.message ?? e) }); } });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/render') { // legacy alias = finalize
+      readJsonBody(req, (body) => { try {
+        const plan = JSON.parse(body);
+        if (!safe(plan.showId) || !Array.isArray(plan.segments) || !plan.segments.length)
+          return json(res, 422, { error: 'showId + segments required' });
+        startRender(plan.showId, plan, base, res);
+      } catch (e) { json(res, 422, { error: String(e.message ?? e) }); } });
       return;
     }
     if (req.method === 'GET' && seg[0] === 'jobs' && seg.length === 2) {
       const m = loadMeta(seg[1]); if (!m) return json(res, 404, { stage: 'unknown' });
-      return json(res, 200, m.stage === 'ready' ? { ...m, filmUrl: `${base}/films/${safe(seg[1])}.mp4` } : m);
+      return json(res, 200, m.stage === 'ready' ? { ...m, status:'ready', jobHash:m.hash, clipCount:m.clipIds?.length??m.fanAngles, filmUrl: `${base}/films/${safe(seg[1])}/${safe(m.hash)}.mp4` } : m);
     }
-    if (req.method === 'GET' && seg[0] === 'films' && seg.length === 2) {
-      const file = filmPath(seg[1].replace(/\.mp4$/, ''));
+    if (req.method === 'GET' && seg[0] === 'films' && (seg.length === 2 || seg.length === 3)) {
+      const showId = seg[1].replace(/\.mp4$/, '');
+      const meta = loadMeta(showId);
+      const file = seg.length === 3 ? filmPath(showId, seg[2].replace(/\.mp4$/, '')) : filmFileOf(showId, meta);
       if (!existsSync(file)) { res.writeHead(404).end(); return; }
       const size = statSync(file).size; const range = req.headers.range;
       if (range) {
