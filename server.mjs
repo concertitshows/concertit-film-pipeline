@@ -46,7 +46,7 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const exec = promisify(execFile);
-export const PIPELINE_VERSION = '2.0.0-sync-bestshot';
+export const PIPELINE_VERSION = '2.1.0-sync-bestshot-unlimited'; // no duration/angle caps; clip-status resume
 const PORT = Number(process.env.PORT ?? 8787);
 const DATA = process.env.DATA_DIR ?? join(process.cwd(), 'data');
 const MAX_CLIP_BYTES = 2 * 1024 * 1024 * 1024;
@@ -225,12 +225,16 @@ async function analyzeAudio(file, startSec, endSec, hasAudio) {
 
 /** Per-~1 s window scores from frames + audio envelope. */
 function buildWindows(frames, audio, startSec, endSec) {
+  // Pointer walk (frames are time-ordered): O(windows + frames), so a
+  // 4-hour film's 14,400 windows stay cheap — no duration cap.
   const windows = [];
+  let fi = 0;
   for (let ws = Math.floor(startSec); ws < endSec; ws += 1) {
-    const inWin = frames.filter((f) => f.t >= ws && f.t < ws + 1);
-    const near = inWin.length ? inWin : frames.reduce((best, f) =>
-      (!best || Math.abs(f.t - (ws + 0.5)) < Math.abs(best.t - (ws + 0.5)) ? f : best), null) ? [frames.reduce((best, f) =>
-      (!best || Math.abs(f.t - (ws + 0.5)) < Math.abs(best.t - (ws + 0.5)) ? f : best), null)] : [];
+    while (fi < frames.length - 1 && frames[fi + 1].t < ws + 0.5) fi++;
+    const inWin = [];
+    for (let j = fi; j < frames.length && frames[j].t < ws + 1; j++)
+      if (frames[j].t >= ws) inWin.push(frames[j]);
+    const near = inWin.length ? inWin : (frames.length ? [frames[fi]] : []);
     const h0 = clamp(Math.round((ws - startSec) * ENVELOPE_HZ), 0, audio.rms.length);
     const h1 = clamp(Math.round((ws + 1 - startSec) * ENVELOPE_HZ), h0, audio.rms.length);
     let aSq = 0, aClip = 0, aPeak = 0;
@@ -252,8 +256,8 @@ function buildWindows(frames, audio, startSec, endSec) {
     const frozen = diffs.length > 0 && mean(diffs) < 0.3;
     let score = comp.sharpness * 0.32 + comp.exposure * 0.15 + comp.contrast * 0.12
       + comp.saturation * 0.08 + comp.stability * 0.13 + comp.audio * 0.20;
-    if (blackFrac > 0.92 || meanLuma < 12) score *= 0.05;       // black rejection
-    else if (frozen) score *= 0.35;                              // frozen rejection
+    if (blackFrac > 0.92 || meanLuma < 12) score *= 0.05;
+    else if (frozen) score *= 0.35;
     windows.push({
       sourceStartSec: ws, score: round(score, 1),
       sharpness: round(comp.sharpness, 1), exposure: round(comp.exposure, 1),
@@ -722,6 +726,12 @@ export function createFilmServer() {
     if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,PUT,POST', 'Access-Control-Allow-Headers': 'Content-Type,Range' }).end(); return; }
     if (req.method === 'GET' && url.pathname === '/health')
       return json(res, 200, { ok: true, service: 'concertit-film-pipeline', pipelineVersion: PIPELINE_VERSION, width: FILM_W, height: FILM_H });
+    if (req.method === 'GET' && seg[0] === 'jobs' && seg[2] === 'clips' && seg.length === 4) {
+      // Resume check: app skips re-uploading angles the worker already has.
+      const f = clipPath(seg[1], seg[3]);
+      if (!existsSync(f)) return json(res, 404, { ok: false, bytes: 0 });
+      return json(res, 200, { ok: true, clipId: seg[3], bytes: statSync(f).size });
+    }
     if (req.method === 'PUT' && seg[0] === 'jobs' && seg[2] === 'clips' && seg.length === 4) {
       if (!safe(seg[1]) || !safe(seg[3])) return json(res, 422, { error: 'invalid show/clip id' });
       const dest = clipPath(seg[1], seg[3]); mkdirSync(join(DATA, safe(seg[1])), { recursive: true });
