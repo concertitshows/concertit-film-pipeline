@@ -18,10 +18,14 @@
  *   1. Probe + analyse every clip from its actual media: sampled-frame
  *      sharpness/exposure/contrast/saturation/motion, black/frozen rejection,
  *      per-second window scores, audio RMS/clipping/silence, resolution/fps.
- *   2. Audio sync refinement: mono PCM onset envelope (100 Hz) cross-correlated
- *      against the best anchor angle, searching +/-3 s around the timestamp
- *      prediction. Applied only when the correlation peak is confident;
- *      syncOffsetMs + syncConfidence are recorded per clip.
+ *   2. Audio sync (CG consensus): smoothed-onset/log-RMS fingerprint feature,
+ *      ALL-PAIRS cross-correlation with offset voting on a sync graph
+ *      (weighted-median relaxation, outlier-edge rejection). Two modes:
+ *      'occurrence' (live shows) gates audio to +/-3 s around timestamps so
+ *      repeated choruses cannot misalign; 'content' (demo/replay, or
+ *      plan.syncMode) searches globally and ignores sequential timestamps.
+ *      NEVER silent concat: content-mode angles that fail sync are excluded
+ *      and reported, occurrence-mode fallbacks are flagged in analysis.
  *   3. Master timeline partition: overlapping angles never replay the same
  *      moment. The covered timeline is cut into intervals (angle boundaries +
  *      1 s grid), the best-scoring covering angle wins each interval (with a
@@ -46,15 +50,15 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const exec = promisify(execFile);
-export const PIPELINE_VERSION = '3.2.1-upload-progress'; // 3.2.0 cinematic cutting + atomic .part uploads, live upload bytes in film status, abort cleanup
+export const PIPELINE_VERSION = '3.5.1-mel-gcc-sync'; // fast render + all-pairs graph + mel-FFT coarse / GCC-PHAT fine + immutable timeline + span invariant
 const PORT = Number(process.env.PORT ?? 8787);
 const DATA = process.env.DATA_DIR ?? join(process.cwd(), 'data');
 const MAX_CLIP_BYTES = 2 * 1024 * 1024 * 1024;
 const FILM_W = clampInt(process.env.FILM_WIDTH, 720, 144, 2160);
 const FILM_H = clampInt(process.env.FILM_HEIGHT, 1280, 144, 3840);
-const FILM_CRF = clampInt(process.env.FILM_CRF, 21, 16, 32);
+const FILM_CRF = clampInt(process.env.FILM_CRF, 22, 16, 32);
 const FILM_PRESET = ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium'].includes(process.env.FILM_PRESET)
-  ? process.env.FILM_PRESET : 'veryfast';
+  ? process.env.FILM_PRESET : 'ultrafast';
 const MIN_SHOT_SEC = 2.5;
 const EDGE_TRIM_SEC = 0.15;
 const XFADE_SEC = 0.08;
@@ -146,7 +150,11 @@ async function analyzeFrames(file, startSec, endSec) {
   const S = 96, frameBytes = S * S * 3;
   const frames = [];
   let buf = Buffer.alloc(0), prevLuma = null, idx = 0;
-  await ffmpegStream(['-v', 'error', '-ss', String(startSec), '-i', file, '-t', String(dur),
+  // -skip_frame nokey: decode keyframes only (~1-2/s on phones). The fps
+  // filter alone still decodes every full-res frame before dropping —
+  // that was ~1/3 of total render time. Window scores use nearest frame,
+  // so keyframe sampling is plenty for sharpness/exposure/black/frozen.
+  await ffmpegStream(['-v', 'error', '-skip_frame', 'nokey', '-ss', String(startSec), '-i', file, '-t', String(dur),
     '-vf', `fps=${sampleFps.toFixed(4)},scale=${S}:${S},format=rgb24`, '-f', 'rawvideo', '-'], (chunk) => {
     buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
     while (buf.length >= frameBytes) {
@@ -187,14 +195,66 @@ async function analyzeFrames(file, startSec, endSec) {
 }
 
 /* ------------------------------------------------------- audio analysis */
+/** Iterative radix-2 FFT (in-place, real/imag Float64Arrays). */
+function fft(re, im, invert = false) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (invert ? 2 : -2) * Math.PI / len;
+    const wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cwr = 1, cwi = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const ur = re[i + k], ui = im[i + k];
+        const vr = re[i + k + len / 2] * cwr - im[i + k + len / 2] * cwi;
+        const vi = re[i + k + len / 2] * cwi + im[i + k + len / 2] * cwr;
+        re[i + k] = ur + vr; im[i + k] = ui + vi;
+        re[i + k + len / 2] = ur - vr; im[i + k + len / 2] = ui - vi;
+        const nwr = cwr * wr - cwi * wi; cwi = cwr * wi + cwi * wr; cwr = nwr;
+      }
+    }
+  }
+  if (invert) for (let i = 0; i < n; i++) { re[i] /= n; im[i] /= n; }
+}
+const MEL_BANDS = 8, MEL_HZ = 50; // 20 ms hop, 8 log bands 100 Hz-8 kHz
+
 /** Decode mono PCM, keep only a 100 Hz RMS/peak/clip envelope + onset curve. */
 async function analyzeAudio(file, startSec, endSec, hasAudio) {
   const dur = Math.max(0.1, endSec - startSec);
   const hops = Math.max(1, Math.ceil(dur * ENVELOPE_HZ));
   const rms = new Float32Array(hops), peak = new Float32Array(hops), clip = new Float32Array(hops);
-  if (!hasAudio) return { rms, peak, clip, onset: new Float32Array(hops), silent: true };
+  if (!hasAudio) return { rms, peak, clip, onset: new Float32Array(hops), mel: null, silent: true };
   const SR = 16000, hopSamples = SR / ENVELOPE_HZ;
   let hop = 0, inHop = 0, sumSq = 0, pk = 0, clipped = 0, carry = Buffer.alloc(0);
+  // Mel-FFT coarse sync feature, computed streaming (512 window / 320 hop
+  // at 16 kHz = 50 Hz frames). Bounded: 8 bands x 50 Hz x 4 B = 1.6 KB/s.
+  const melFrames = Math.max(1, Math.ceil(dur * MEL_HZ));
+  const mel = new Float32Array(melFrames * MEL_BANDS);
+  const melWin = new Float32Array(512); let melFill = 0, melFrame = 0, sinceMel = 0, melPos = 0; // ring buffer
+  const hann = Array.from({ length: 512 }, (_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / 511));
+  const bandBins = [];
+  { const edges = Array.from({ length: MEL_BANDS + 1 }, (_, b) => 100 * Math.pow(80, b / MEL_BANDS));
+    for (let b = 0; b < MEL_BANDS; b++) {
+      const lo = Math.max(1, Math.floor(edges[b] * 512 / SR)), hi = Math.min(256, Math.ceil(edges[b + 1] * 512 / SR));
+      bandBins.push([lo, Math.max(lo + 1, hi)]);
+    } }
+  const pushMel = () => {
+    if (melFrame >= melFrames) return;
+    const re = new Float64Array(512), im = new Float64Array(512);
+    for (let i = 0; i < 512; i++) re[i] = melWin[(melPos + i) % 512] * hann[i];
+    fft(re, im);
+    for (let b = 0; b < MEL_BANDS; b++) {
+      const [lo, hi] = bandBins[b]; let acc = 0;
+      for (let k = lo; k < hi; k++) acc += Math.hypot(re[k], im[k]);
+      mel[melFrame * MEL_BANDS + b] = Math.log(acc / (hi - lo) + 1e-6);
+    }
+    melFrame++;
+  };
   const flush = () => {
     if (hop >= hops) return;
     rms[hop] = Math.sqrt(sumSq / Math.max(1, inHop));
@@ -208,6 +268,8 @@ async function analyzeAudio(file, startSec, endSec, hasAudio) {
     for (let off = 0; off < usable; off += 2) {
       const x = b.readInt16LE(off) / 32768;
       sumSq += x * x; const ax = Math.abs(x); if (ax > pk) pk = ax; if (ax > 0.99) clipped++;
+      melWin[melPos] = x; melPos = (melPos + 1) % 512; if (melFill < 512) melFill++;
+      if (++sinceMel >= 320 && melFill >= 512) { pushMel(); sinceMel = 0; }
       if (++inHop >= hopSamples) flush();
     }
     carry = b.subarray(usable);
@@ -221,7 +283,7 @@ async function analyzeAudio(file, startSec, endSec, hasAudio) {
   const smooth = new Float32Array(hops);
   for (let i = 0; i < hops; i++) smooth[i] = (onset[i - 1] ?? 0) * 0.25 + onset[i] * 0.5 + (onset[i + 1] ?? 0) * 0.25;
   let maxRms = 0; for (let i = 0; i < hops; i++) if (rms[i] > maxRms) maxRms = rms[i];
-  return { rms, peak, clip, onset: smooth, silent: maxRms < 0.0005 };
+  return { rms, peak, clip, onset: smooth, mel: { bands: MEL_BANDS, hz: MEL_HZ, frames: melFrame, data: mel.subarray(0, melFrame * MEL_BANDS) }, silent: maxRms < 0.0005 };
 }
 
 /** Per-~1 s window scores from frames + audio envelope. */
@@ -279,18 +341,89 @@ function resolutionFpsScore(p) {
 }
 
 /* ------------------------------------------------------------- sync */
-/** Pearson cross-correlation of onset envelopes over delta in +/-3 s.
- *  Returns best correction to B's nominal timeline start, or null. */
+/** Sync feature: two channels derived from the cached analysis envelopes.
+ *  Mario root cause (Dec 14): raw onset spikes are ~1 hop (10 ms) wide, so
+ *  a 50 ms coarse sweep steps over the true peak — r falls 0.63 -> 0.07
+ *  with a 20 ms grid offset — and quiet room audio (-35..-39 dB RMS) gave
+ *  best confidences of only 0.35-0.49, below the 0.6 gate, so no angle
+ *  synced and the film spliced all 6 clips sequentially (185.7 s).
+ *  Fix: Gaussian-smooth the onset (sigma 30 ms) and add a detrended
+ *  log-RMS channel; on the real Mario audio the combined feature peaks at
+ *  r=0.65-0.83 with a peak wide enough for a 50 ms coarse sweep, then a
+ *  10 ms fine pass around the top coarse peaks lands the exact offset. */
+function syncFeature(audio) {
+  if (audio._syncFeat) return audio._syncFeat;
+  const onset = audio.onset, n = onset.length;
+  const smooth = (arr, sigma) => {
+    const radius = Math.ceil(sigma * 3), kernel = [];
+    let kSum = 0;
+    for (let i = -radius; i <= radius; i++) { const w = Math.exp(-0.5 * (i / sigma) ** 2); kernel.push(w); kSum += w; }
+    const out = new Float32Array(arr.length);
+    for (let i = 0; i < arr.length; i++) {
+      let acc = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const j = clamp(i + k, 0, arr.length - 1);
+        acc += arr[j] * kernel[k + radius];
+      }
+      out[i] = acc / kSum;
+    }
+    return out;
+  };
+  const normalize = (arr) => {
+    let meanV = 0; for (const v of arr) meanV += v; meanV /= Math.max(1, arr.length);
+    let sq = 0; for (const v of arr) sq += (v - meanV) ** 2;
+    const sd = Math.sqrt(sq / Math.max(1, arr.length)) || 1;
+    const out = new Float32Array(arr.length);
+    for (let i = 0; i < arr.length; i++) out[i] = (arr[i] - meanV) / sd;
+    return out;
+  };
+  const channels = [normalize(smooth(onset, 3))];
+  if (audio.rms?.length === n) {
+    const logRms = new Float32Array(n);
+    for (let i = 0; i < n; i++) logRms[i] = Math.log(audio.rms[i] + 1e-4);
+    // Detrend with a 1 s moving average so slow level drift between
+    // phones/positions does not dominate the correlation.
+    const half = 50, prefix = new Float64Array(n + 1);
+    for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i] + logRms[i];
+    const detrended = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const a = Math.max(0, i - half), b = Math.min(n, i + half + 1);
+      detrended[i] = logRms[i] - (prefix[b] - prefix[a]) / (b - a);
+    }
+    channels.push(normalize(smooth(detrended, 2)));
+  }
+  // Mel-FFT coarse channels (Claude CGC): spectral shape survives room/
+  // position/gain differences that flatten onset/RMS. Resampled 50->100 Hz
+  // onto the envelope grid; each band normalized, half weight per band.
+  if (audio.mel?.frames > 50) {
+    const { bands, frames, data } = audio.mel;
+    for (let b = 0; b < bands; b++) {
+      const arr = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const f = Math.min(frames - 1, Math.floor(i * MEL_HZ / ENVELOPE_HZ));
+        arr[i] = data[f * bands + b];
+      }
+      const norm = normalize(smooth(arr, 2));
+      for (let i = 0; i < n; i++) norm[i] *= 0.3;
+      channels.push(norm);
+    }
+  }
+  const prefixes = channels.map((arr) => {
+    const sum = new Float64Array(arr.length + 1), sq = new Float64Array(arr.length + 1);
+    for (let i = 0; i < arr.length; i++) { sum[i + 1] = sum[i] + arr[i]; sq[i + 1] = sq[i] + arr[i] * arr[i]; }
+    return { sum, sq };
+  });
+  audio._syncFeat = { channels, prefixes, length: n };
+  return audio._syncFeat;
+}
+
+/** Pearson cross-correlation of sync features over delta in +/-3 s
+ *  (or global for demo/replay). Returns best correction to B's nominal
+ *  timeline start, or null. */
 function correlateOffset(anchor, cand, allowGlobalAudioSync = false) {
   if (anchor.audio.silent || cand.audio.silent) return null;
-  const prefix = (arr) => {
-    const s = new Float64Array(arr.length + 1), sq = new Float64Array(arr.length + 1);
-    for (let i = 0; i < arr.length; i++) { s[i + 1] = s[i] + arr[i]; sq[i + 1] = sq[i] + arr[i] * arr[i]; }
-    return { s, sq };
-  };
-  const pA = anchor.audio._prefix ??= prefix(anchor.audio.onset);
-  const pB = cand.audio._prefix ??= prefix(cand.audio.onset);
-  const results = [];
+  const featA = syncFeature(anchor.audio), featB = syncFeature(cand.audio);
+  const chanCount = Math.min(featA.channels.length, featB.channels.length);
   // Diego Dec 14: BOTH timestamps + audio. Production: timestamps primary
   // (repeated choruses make audio-only matching ambiguous) — audio search is
   // constrained to +/-3s around the timestamp placement and matches
@@ -302,52 +435,117 @@ function correlateOffset(anchor, cand, allowGlobalAudioSync = false) {
   const globalSearch = allowGlobalAudioSync && nominalOverlapSec < 2;
   const loDelta = globalSearch ? Math.round(anchor.adjStartMs + 5000 - cand.durSec*1000 - cand.nominalStartMs) : -SYNC_SEARCH_MS;
   const hiDelta = globalSearch ? Math.round(anchor.adjEndMs - 5000 - cand.nominalStartMs) : SYNC_SEARCH_MS;
-  const stepMs = globalSearch ? 50 : 10;
-  for (let deltaMs = loDelta; deltaMs <= hiDelta; deltaMs += stepMs) {
+  const evaluate = (deltaMs, capHops = 4000, channels = chanCount) => {
     const bStart = cand.nominalStartMs + deltaMs;
     const ovStart = Math.max(anchor.adjStartMs, bStart);
     const ovEnd = Math.min(anchor.adjEndMs, bStart + cand.durSec * 1000);
     const ovSec = (ovEnd - ovStart) / 1000;
-    if (ovSec < (globalSearch ? 5 : 2)) continue;
-    // Anchor envelope index range for the overlap (cap 120 s, take the middle).
+    if (ovSec < (globalSearch ? 5 : 2)) return null;
     let a0 = Math.round((anchor.startSec + (ovStart - anchor.adjStartMs) / 1000 - anchor.analysisStartSec) * ENVELOPE_HZ);
     let a1 = Math.round((anchor.startSec + (ovEnd - anchor.adjStartMs) / 1000 - anchor.analysisStartSec) * ENVELOPE_HZ);
-    if (a1 - a0 > 12000) { const mid = (a0 + a1) >> 1; a0 = mid - 6000; a1 = mid + 6000; }
-    // Envelope index shift: sourceB - sourceA is constant across the overlap.
+    if (a1 - a0 > capHops) { const mid = (a0 + a1) >> 1; a0 = mid - capHops / 2; a1 = mid + capHops / 2; }
     const shift = Math.round((((cand.startSec - anchor.startSec)
       - (bStart - anchor.adjStartMs) / 1000)
       - (cand.analysisStartSec - anchor.analysisStartSec)) * ENVELOPE_HZ);
     const b0 = a0 + shift, b1 = a1 + shift;
-    if (a0 < 0 || b0 < 0 || a1 > anchor.audio.onset.length || b1 > cand.audio.onset.length) continue;
+    if (a0 < 0 || b0 < 0 || a1 > featA.length || b1 > featB.length) return null;
     const n = a1 - a0;
-    if (n < 200) continue;
-    const sumA = pA.s[a1] - pA.s[a0], sumB = pB.s[b1] - pB.s[b0];
-    const varA = (pA.sq[a1] - pA.sq[a0]) - (sumA * sumA) / n;
-    const varB = (pB.sq[b1] - pB.sq[b0]) - (sumB * sumB) / n;
-    if (varA <= 1e-9 || varB <= 1e-9) continue;
-    let sumAB = 0;
-    const oA = anchor.audio.onset, oB = cand.audio.onset;
-    for (let i = 0; i < n; i++) sumAB += oA[a0 + i] * oB[b0 + i];
-    const r = (sumAB - (sumA * sumB) / n) / Math.sqrt(varA * varB);
-    results.push({ deltaMs, r, ovSec });
+    if (n < 200) return null;
+    let num = 0, varA = 0, varB = 0;
+    for (let ch = 0; ch < channels; ch++) {
+      const pA = featA.prefixes[ch], pB = featB.prefixes[ch];
+      const sumA = pA.sum[a1] - pA.sum[a0], sumB = pB.sum[b1] - pB.sum[b0];
+      varA += (pA.sq[a1] - pA.sq[a0]) - (sumA * sumA) / n;
+      varB += (pB.sq[b1] - pB.sq[b0]) - (sumB * sumB) / n;
+      const cA = featA.channels[ch], cB = featB.channels[ch];
+      let sumAB = 0;
+      for (let i = 0; i < n; i++) sumAB += cA[a0 + i] * cB[b0 + i];
+      num += sumAB - (sumA * sumB) / n;
+    }
+    if (!(varA > 1e-9) || !(varB > 1e-9) || !Number.isFinite(num)) return null;
+    const r = num / Math.sqrt(varA * varB);
+    return Number.isFinite(r) ? { deltaMs, r, ovSec } : null;
+  };
+  // Coarse 50 ms sweep over the smoothed feature (peak is now ~100 ms
+  // wide), then a 10 ms fine pass around each of the top separated
+  // coarse peaks so a grid offset can never hide the true alignment.
+  const coarse = [];
+  const coarseStep = chanCount > 2 ? 100 : 50; // mel peak is wide
+  for (let deltaMs = loDelta; deltaMs <= hiDelta; deltaMs += coarseStep) {
+    const res = evaluate(deltaMs, 1500);
+    if (res) coarse.push(res);
   }
-  if (!results.length) return null;
-  results.sort((x, y) => y.r - x.r);
-  const best = results[0];
-  const second = results.find((x) => Math.abs(x.deltaMs - best.deltaMs) > 200)?.r ?? 0;
-  // Parabolic sub-hop refinement around the peak.
-  const at = (d) => results.find((x) => x.deltaMs === d)?.r;
+  if (!coarse.length) return null;
+  coarse.sort((x, y) => y.r - x.r);
+  const peaks = [];
+  for (const res of coarse) {
+    if (peaks.length >= 5) break;
+    if (peaks.every((p) => Math.abs(p.deltaMs - res.deltaMs) > 200)) peaks.push(res);
+  }
+  const fine = [];
+  for (const peak of peaks) {
+    for (let d = -110; d <= 110; d += 10) {
+      const res = evaluate(peak.deltaMs + d, 4000, Math.min(2, chanCount));
+      if (res) fine.push(res);
+    }
+  }
+  fine.sort((x, y) => y.r - x.r);
+  const best = fine[0];
+  const second = Math.max(
+    fine.find((x) => Math.abs(x.deltaMs - best.deltaMs) > 200)?.r ?? 0,
+    coarse.find((x) => Math.abs(x.deltaMs - best.deltaMs) > 200)?.r ?? 0);
+  // Parabolic sub-hop refinement around the fine peak.
+  const at = (d) => fine.find((x) => x.deltaMs === d)?.r;
   const rm = at(best.deltaMs - 10), rp = at(best.deltaMs + 10);
   let refined = best.deltaMs;
   if (rm != null && rp != null) {
     const denom = rm - 2 * best.r + rp;
     if (denom < 0) refined = best.deltaMs + clamp((0.5 * (rm - rp) / denom) * 10, -10, 10);
   }
+  // GCC-PHAT fine refinement on the smoothed-onset channel over the best
+  // overlap: phase-only weighting sharpens the lag peak. Applied only when
+  // it agrees with the Pearson peak within 50 ms (else Pearson stands).
+  let gccLagMs = null;
+  try {
+    const segLen = 4096, aSeg = new Float64Array(segLen), bSeg = new Float64Array(segLen);
+    const bStart = cand.nominalStartMs + best.deltaMs;
+    const ovStart = Math.max(anchor.adjStartMs, bStart);
+    const a0 = Math.round((anchor.startSec + (ovStart - anchor.adjStartMs) / 1000 - anchor.analysisStartSec) * ENVELOPE_HZ);
+    const shift = Math.round((((cand.startSec - anchor.startSec) - (bStart - anchor.adjStartMs) / 1000)
+      - (cand.analysisStartSec - anchor.analysisStartSec)) * ENVELOPE_HZ);
+    const cA = featA.channels[0], cB = featB.channels[0];
+    let filled = 0;
+    for (let i = 0; i < segLen; i++) {
+      const ai = a0 + i, bi = a0 + shift + i;
+      if (ai >= 0 && ai < featA.length && bi >= 0 && bi < featB.length) { aSeg[i] = cA[ai]; bSeg[i] = cB[bi]; filled++; }
+    }
+    if (filled > 500) {
+      const aIm = new Float64Array(segLen), bIm = new Float64Array(segLen);
+      fft(aSeg, aIm); fft(bSeg, bIm);
+      const cRe = new Float64Array(segLen), cIm = new Float64Array(segLen);
+      for (let k = 0; k < segLen; k++) {
+        const pr = aSeg[k] * bSeg[k] + aIm[k] * bIm[k];
+        const pi = aIm[k] * bSeg[k] - aSeg[k] * bIm[k];
+        const mag = Math.hypot(pr, pi) || 1;
+        cRe[k] = pr / mag; cIm[k] = pi / mag;
+      }
+      fft(cRe, cIm, true);
+      let peakLag = 0, peakVal = -Infinity;
+      for (let lag = -10; lag <= 10; lag++) {
+        const v = cRe[(lag + segLen) % segLen];
+        if (v > peakVal) { peakVal = v; peakLag = lag; }
+      }
+      // cRe[lag] peaks when B is delayed by lag hops vs A at best.deltaMs,
+      // so the correction moves cand earlier by lag hops.
+      gccLagMs = -peakLag * 10;
+      if (Math.abs(gccLagMs) <= 50) refined = best.deltaMs + gccLagMs;
+    }
+  } catch { /* PHAT is refinement only */ }
   const atBoundary = !globalSearch && Math.abs(best.deltaMs) >= SYNC_SEARCH_MS - 10;
   const confident = globalSearch
-    ? best.r >= 0.6 && (best.r - second >= 0.08 || best.r >= 0.85)
+    ? best.r >= 0.55 && (best.r - second >= 0.08 || best.r >= 0.8)
     : best.r >= 0.5 && (best.r - second >= 0.05 || best.r >= 0.8) && !atBoundary;
-  return { deltaMs: Math.round(refined), confidence: round(clamp(best.r, 0, 1)), secondPeak: round(second), overlapSec: round(best.ovSec, 1), confident };
+  return { deltaMs: Math.round(refined), confidence: round(clamp(best.r, 0, 1)), secondPeak: round(second), overlapSec: round(best.ovSec, 1), confident, gccLagMs, melChannels: Math.max(0, chanCount - 2) };
 }
 
 function windowScoreAt(cand, sourceSec) {
@@ -392,6 +590,8 @@ function musicalEvents(usable, minStart, maxEnd) {
   const events = new Map(); // masterMs -> strength 0..1
   if (ref) {
     const onset = ref.audio.onset, rms = ref.audio.rms;
+    const rmsPrefix = new Float64Array(rms.length + 1);
+    for (let i = 0; i < rms.length; i++) rmsPrefix[i + 1] = rmsPrefix[i] + rms[i];
     const sorted = [...onset].sort((a, b) => a - b);
     const p90 = sorted[Math.floor(sorted.length * 0.985)] || sorted[sorted.length-1] || 1;
     for (let h = 15; h < onset.length - 15; h++) {
@@ -400,7 +600,9 @@ function musicalEvents(usable, minStart, maxEnd) {
       let isPeak = onset[h] > 0.35 * p90;
       for (let k = -12; k <= 12 && isPeak; k++) if (onset[h + k] > onset[h]) isPeak = false;
       // Phrase boundary: sustained energy drop/rise over ~0.8 s.
-      const before = mean([...rms.slice(Math.max(0, h - 80), h)]), after = mean([...rms.slice(h, h + 80)]);
+      // Prefix sums: slice+mean per hop was O(n*160) with allocations.
+      const before = (rmsPrefix[h] - rmsPrefix[Math.max(0, h - 80)]) / Math.min(80, h);
+      const after = (rmsPrefix[Math.min(rms.length, h + 80)] - rmsPrefix[h]) / Math.max(1, Math.min(80, rms.length - h));
       const phrase = before > 0.01 && Math.abs(Math.log((after + 1e-4) / (before + 1e-4))) > 0.55;
       if (isPeak || phrase) {
         const key = Math.round(masterMs / 100) * 100;
@@ -450,8 +652,12 @@ export function partitionTimeline(cands) {
   const events = musicalEvents(usable, minStart, maxEnd);
   // Energy normalization across the timeline.
   let eMax = 0.001;
-  for (let t = minStart; t < maxEnd; t += 500) eMax = Math.max(eMax, energyAt(usable, t));
-  const energyNorm = (t) => clamp(energyAt(usable, t) / eMax, 0, 1);
+  // Precompute a 250 ms energy grid once; beam search called energyAt
+  // (loop over all angles) for every candidate shot — millions of calls.
+  const gridMs = 250, gridN = Math.max(1, Math.ceil((maxEnd - minStart) / gridMs) + 1);
+  const eGrid = new Float32Array(gridN);
+  for (let i = 0; i < gridN; i++) { eGrid[i] = energyAt(usable, minStart + i * gridMs); if (eGrid[i] > eMax) eMax = eGrid[i]; }
+  const energyNorm = (t) => clamp((eGrid[clamp(Math.round((t - minStart) / gridMs), 0, gridN - 1)] ?? 0) / eMax, 0, 1);
 
   const allShots = [];
   for (const run of runs) {
@@ -476,7 +682,8 @@ export function partitionTimeline(cands) {
     // Beam search over shot sequences.
     let beam = [{ idx: 0, shots: [], score: 0, last: null, lastUseEnd: new Map(), useSec: new Map() }];
     let finished = [];
-    for (let step = 0; step < 400 && beam.length; step++) {
+    const beamWidth = runDur > 600 ? 48 : runDur > 180 ? 120 : 420; // 4 h set: narrow beam, shots unbounded
+    for (let step = 0; step < points.length + 2 && beam.length; step++) {
       const next = [];
       for (const st of beam) {
         const t0 = points[st.idx];
@@ -543,14 +750,14 @@ export function partitionTimeline(cands) {
       for (const st of next) { if (!byPos.has(st.idx)) byPos.set(st.idx, []); byPos.get(st.idx).push(st); }
       for (const list of byPos.values()) list.sort((a, b) => b.score - a.score);
       const kept = [], perKey = new Map();
-      for (let rank = 0; kept.length < 420; rank++) {
+      for (let rank = 0; kept.length < beamWidth; rank++) {
         let added = false;
         for (const list of byPos.values()) {
           const st = list[rank]; if (!st) continue;
           const key = `${st.idx}:${st.last?.clipId}`;
           if ((perKey.get(key) ?? 0) >= 8) continue;
           perKey.set(key, (perKey.get(key) ?? 0) + 1); kept.push(st); added = true;
-          if (kept.length >= 420) break;
+          if (kept.length >= beamWidth) break;
         }
         if (!added) break;
       }
@@ -585,11 +792,15 @@ export function partitionTimeline(cands) {
 
 
 /* ------------------------------------------------------------- render */
-async function renderPartVideo(src, startSec, durSec, out) {
-  const vf = `scale=${FILM_W}:${FILM_H}:force_original_aspect_ratio=increase,crop=${FILM_W}:${FILM_H},fps=30,setsar=1,format=yuv420p`;
+async function renderPartVideo(src, startSec, durSec, out, probeInfo) {
+  // Source already at film size (app records 720p portrait): scale/crop
+  // is a no-op that still touches every pixel. Skip it.
+  const exact = probeInfo && probeInfo.width === FILM_W && probeInfo.height === FILM_H;
+  const vf = exact ? 'fps=30,setsar=1,format=yuv420p'
+    : `scale=${FILM_W}:${FILM_H}:force_original_aspect_ratio=increase,crop=${FILM_W}:${FILM_H},fps=30,setsar=1,format=yuv420p`;
   await ffmpeg(['-y', '-v', 'error', '-ss', String(startSec), '-i', src, '-t', String(durSec),
     '-vf', vf, '-map', '0:v:0', '-an', '-c:v', 'libx264', '-preset', FILM_PRESET, '-crf', String(FILM_CRF),
-    '-threads', '2', '-g', '60', '-video_track_timescale', '30000', '-r', '30', out]);
+    '-g', '60', '-video_track_timescale', '30000', '-r', '30', out]);
 }
 
 async function renderPartAudio(src, cand, startSec, durSec, extSec, fadeEdges, out) {
@@ -602,11 +813,14 @@ async function renderPartAudio(src, cand, startSec, durSec, extSec, fadeEdges, o
   const filter = `${padLeft > 0 ? `adelay=${Math.round(padLeft * 1000)}:all=1,` : ''}`
     + `aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=0:${total.toFixed(3)},asetpts=N/SR/TB${fades}`;
   if (cand.probe.hasAudio) {
+    // PCM parts: AAC-encoding every part, then re-encoding the crossfade,
+    // then re-encoding loudnorm was 3 lossy encodes + loudnorm's 192 kHz
+    // upsampling (4 s per 32 s of audio locally). One AAC encode at the end.
     await ffmpeg(['-y', '-v', 'error', '-ss', String(inStart), '-i', src, '-t', String(total - padLeft),
-      '-map', '0:a:0', '-af', filter, '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', out]);
+      '-map', '0:a:0', '-af', filter, '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', out]);
   } else {
     await ffmpeg(['-y', '-v', 'error', '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
-      '-t', String(total), '-af', filter, '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', out]);
+      '-t', String(total), '-af', filter, '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', out]);
   }
 }
 
@@ -644,7 +858,10 @@ async function render(showId, plan, base, hash) {
       }
       clipInfo.get(s.clipId).ranges.push(s);
     }
-    for (const [clipId, info] of clipInfo) {
+    // Analyse clips in parallel (concurrency 3): no gain on a 0.1-CPU
+    // free host, large gain on any real worker. Analysis is cached per
+    // clip (size+range key) so retries/re-renders skip it entirely.
+    const analyseOne = async ([clipId, info]) => {
       info.probe = await probe(info.file).catch((e) => { throw new Error(`clip ${clipId} unusable: ${e.message}`); });
       const starts = info.ranges.map((s) => Math.max(0, Number(s.startSec) || 0));
       const ends = info.ranges.map((s) => {
@@ -654,10 +871,33 @@ async function render(showId, plan, base, hash) {
       info.analysisStartSec = Math.min(...starts);
       info.analysisEndSec = Math.max(...ends);
       if (info.analysisEndSec - info.analysisStartSec < 0.2) throw new Error(`clip ${clipId} has no usable range`);
-      const frames = await analyzeFrames(info.file, info.analysisStartSec, info.analysisEndSec);
-      if (!frames.length) throw new Error(`clip ${clipId} decoded no frames`);
-      info.audio = await analyzeAudio(info.file, info.analysisStartSec, info.analysisEndSec, info.probe.hasAudio);
-      info.windows = buildWindows(frames, info.audio, info.analysisStartSec, info.analysisEndSec);
+      const cacheFile = join(dir, `analysis-${safe(clipId)}-${info.probe.sizeBytes}-${Math.round(info.analysisStartSec*100)}-${Math.round(info.analysisEndSec*100)}.json`);
+      let cached = null;
+      try { cached = JSON.parse(readFileSync(cacheFile, 'utf8')); } catch { /* cold */ }
+      if (cached?.windows?.length) {
+        // Buffer.from may return a pooled slice: respect byteOffset/length
+        // or the envelope decodes as garbage/NaN on warm-cache re-renders.
+        const dec = (b64) => { const b = Buffer.from(b64, 'base64');
+          return new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); };
+        info.audio = { rms: dec(cached.rms), peak: dec(cached.peak), clip: dec(cached.clip), onset: dec(cached.onset), silent: cached.silent,
+          mel: cached.mel ? { bands: cached.mel.bands, hz: cached.mel.hz, frames: cached.mel.frames, data: dec(cached.mel.data) } : null };
+        info.windows = cached.windows;
+      } else {
+        const [frames, audio] = await Promise.all([
+          analyzeFrames(info.file, info.analysisStartSec, info.analysisEndSec),
+          analyzeAudio(info.file, info.analysisStartSec, info.analysisEndSec, info.probe.hasAudio),
+        ]);
+        if (!frames.length) throw new Error(`clip ${clipId} decoded no frames`);
+        info.audio = audio;
+        info.windows = buildWindows(frames, info.audio, info.analysisStartSec, info.analysisEndSec);
+        try {
+          const enc = (a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength).toString('base64');
+          const melCache = info.audio.mel && info.analysisEndSec - info.analysisStartSec <= 900
+            ? { bands: info.audio.mel.bands, hz: info.audio.mel.hz, frames: info.audio.mel.frames, data: enc(info.audio.mel.data) } : null;
+          writeFileSync(cacheFile, JSON.stringify({ windows: info.windows, silent: info.audio.silent, mel: melCache,
+            rms: enc(info.audio.rms), peak: enc(info.audio.peak), clip: enc(info.audio.clip), onset: enc(info.audio.onset) }));
+        } catch { /* cache is best-effort */ }
+      }
       const avg = (k) => round(mean(info.windows.map((w) => w[k])), 1);
       info.breakdown = {
         sharpness: avg('sharpness'), exposure: avg('exposure'), contrast: avg('contrast'),
@@ -671,6 +911,12 @@ async function render(showId, plan, base, hash) {
       const mediaScore = mean(info.windows.map((w) => w.score)) * 0.85 + info.breakdown.resolutionFps * 0.15;
       info.mediaScore = round(mediaScore, 1);
       info.meanLumaBlack = info.breakdown.blackFrac > 0.97;
+    };
+    {
+      const entries = [...clipInfo.entries()]; let nextIdx = 0;
+      await Promise.all(Array.from({ length: Math.min(3, entries.length) }, async () => {
+        while (nextIdx < entries.length) await analyseOne(entries[nextIdx++]);
+      }));
     }
 
     /* ---- segment candidates on the nominal master timeline ---- */
@@ -707,7 +953,7 @@ async function render(showId, plan, base, hash) {
         nominalStartMs: Math.round(nominalStartMs), hasTimestamp: captureMs != null,
         appScore, clipScore, mediaScore: info.mediaScore, usable,
         rejectedReason: usable ? null : (durSec < 0.3 ? 'segment shorter than 0.3s' : 'black video'),
-        syncOffsetMs: 0, syncConfidence: 0, syncMethod: 'timestamp',
+        syncOffsetMs: 0, syncConfidence: 0, syncMethod: 'timestamp', syncSecondPeak: null, syncOverlapSec: null, syncVotes: 0, syncResidualMs: null,
         adjStartMs: Math.round(nominalStartMs), adjEndMs: Math.round(nominalStartMs + durSec * 1000),
       });
     }
@@ -715,64 +961,167 @@ async function render(showId, plan, base, hash) {
       throw new Error(`no usable clips (${cands.map((c) => `${c.clipId}: ${c.rejectedReason}`).join('; ')})`);
     }
 
-    /* ---- audio sync refinement, propagated from the best anchor ---- */
-    const syncCache = new Map();
-    const correlateCached = (ref, cand) => {
-      const key = `${cands.indexOf(ref)}>${cands.indexOf(cand)}`;
-      const allowGlobal = plan.allowGlobalAudioSync === true || String(showId).startsWith('demo-');
-      if (!syncCache.has(key)) syncCache.set(key, correlateOffset(ref, cand, allowGlobal));
-      return syncCache.get(key);
-    };
-    const anchor = cands.filter((c) => c.usable && c.hasTimestamp && !c.audio.silent)
-      .sort((a, b) => b.mediaScore * Math.sqrt(Math.min(b.durSec, 30)) - a.mediaScore * Math.sqrt(Math.min(a.durSec, 30)))[0];
+    /* ---- audio sync: all-pairs offset-voting graph (CG consensus) ---- */
+    // Modes: 'content' = align by audio content globally (demo/replay:
+    // same section filmed sequentially, timestamps are NOT occurrence
+    // times); 'occurrence' = live show, timestamps gate audio to +/-3 s
+    // so a repeated chorus can never pull a clip to the wrong occurrence.
+    const syncMode = plan.syncMode === 'content' || plan.syncMode === 'occurrence'
+      ? plan.syncMode
+      : (plan.allowGlobalAudioSync === true || String(showId).startsWith('demo-') ? 'content' : 'occurrence');
+    const syncWarnings = [];
+    const eligible = cands.filter((c) => c.usable && c.hasTimestamp && !c.audio.silent)
+      .sort((a, b) => b.mediaScore * Math.sqrt(Math.min(b.durSec, 30)) - a.mediaScore * Math.sqrt(Math.min(a.durSec, 30)));
+    const anchor = eligible[0] ?? null;
     if (anchor) {
-      anchor.syncMethod = 'anchor'; anchor.syncConfidence = 1;
-      const synced = new Set([anchor]);
-      for (let guard = 0; guard < cands.length; guard++) {
-        let bestPair = null;
-        for (const cand of cands) {
-          if (synced.has(cand) || !cand.usable || !cand.hasTimestamp || cand.audio.silent) continue;
-          for (const ref of synced) {
-            const res = correlateCached(ref, cand);
-            if (res && (!bestPair || res.confidence > bestPair.res.confidence)) bestPair = { cand, ref, res };
+      // All-pairs edges (capped: arena-scale sets pair against the best
+      // angles + timestamp neighbours instead of O(n^2) correlations).
+      const MAX_GRAPH = 60;
+      const graphCands = eligible.slice(0, MAX_GRAPH);
+      if (eligible.length > MAX_GRAPH) syncWarnings.push(`sync graph capped at ${MAX_GRAPH} best angles of ${eligible.length}`);
+      const edges = []; // {a, b, relMs: adjStart_b - adjStart_a, weight, res}
+      const bestObs = new Map();
+      for (const ref of graphCands) {
+        for (const cand of graphCands) {
+          if (ref === cand) continue;
+          if (syncMode === 'occurrence') {
+            const ov = Math.min(ref.nominalStartMs + ref.durSec * 1000, cand.nominalStartMs + cand.durSec * 1000)
+              - Math.max(ref.nominalStartMs, cand.nominalStartMs);
+            if (ov < 2000) continue; // no shared occurrence to correlate
+          }
+          const res = correlateOffset(ref, cand, syncMode === 'content');
+          if (!res) continue;
+          const prev = bestObs.get(cand);
+          if (!prev || res.confidence > prev.confidence) bestObs.set(cand, res);
+          if (res.confident) {
+            edges.push({ a: ref, b: cand, relMs: (cand.nominalStartMs + res.deltaMs) - ref.nominalStartMs,
+              weight: res.confidence * Math.sqrt(Math.min(res.overlapSec, 40)), res });
           }
         }
-        if (!bestPair || !bestPair.res.confident) {
-          // Record best observed confidence for the rest, keep timestamps.
-          for (const cand of cands) {
-            if (synced.has(cand) || !cand.hasTimestamp) continue;
-            let obs = 0;
-            for (const ref of synced) obs = Math.max(obs, correlateCached(ref, cand)?.confidence ?? 0);
-            cand.syncConfidence = obs; cand.syncMethod = 'timestamp';
-          }
-          break;
-        }
-        const { cand, res } = bestPair;
-        cand.syncOffsetMs = res.deltaMs;
-        cand.syncConfidence = res.confidence;
-        cand.syncMethod = 'audio-xcorr';
-        cand.adjStartMs = cand.nominalStartMs + res.deltaMs;
-        cand.adjEndMs = cand.adjStartMs + Math.round(cand.durSec * 1000);
-        synced.add(cand);
       }
-      // If the anchor's own clock was the outlier, every synced clip inherits
-      // its error; with >=3 synced angles the median correction is the
-      // consensus, so re-centre the master timeline on it.
-      const syncedUsable = cands.filter((c) => c.usable && (c.syncMethod === 'anchor' || c.syncMethod === 'audio-xcorr'));
-      if (syncedUsable.length >= 3) {
-        const offsets = syncedUsable.map((c) => c.syncOffsetMs).sort((a, b) => a - b);
-        const median = offsets[Math.floor(offsets.length / 2)];
-        if (Math.abs(median) >= 50) {
-          for (const c of syncedUsable) {
-            c.syncOffsetMs -= median; c.adjStartMs -= median; c.adjEndMs -= median;
+      // Offset voting: positions solved by weighted-median relaxation over
+      // neighbour predictions, anchor fixed; edges with large residuals
+      // (wrong-occurrence / ambiguous peaks) are rejected and re-solved.
+      const pos = new Map([[anchor, anchor.nominalStartMs]]);
+      const solve = (activeEdges) => {
+        pos.clear(); pos.set(anchor, anchor.nominalStartMs);
+        for (let iter = 0; iter < 30; iter++) {
+          let changed = false;
+          for (const cand of graphCands) {
+            if (cand === anchor) continue;
+            const votes = [];
+            for (const e of activeEdges) {
+              if (e.b === cand && pos.has(e.a)) votes.push({ v: pos.get(e.a) + e.relMs, w: e.weight });
+              else if (e.a === cand && pos.has(e.b)) votes.push({ v: pos.get(e.b) - e.relMs, w: e.weight });
+            }
+            if (!votes.length) continue;
+            votes.sort((x, y) => x.v - y.v);
+            const totalW = votes.reduce((sum, x) => sum + x.w, 0);
+            let acc = 0, median = votes[votes.length - 1].v;
+            for (const vote of votes) { acc += vote.w; if (acc >= totalW / 2) { median = vote.v; break; } }
+            if (!pos.has(cand) || Math.abs(pos.get(cand) - median) > 1) { pos.set(cand, median); changed = true; }
           }
+          if (!changed) break;
         }
+      };
+      let activeEdges = edges;
+      solve(activeEdges);
+      const residualLimit = syncMode === 'content' ? 250 : 150;
+      const kept = activeEdges.filter((e) => !pos.has(e.a) || !pos.has(e.b)
+        || Math.abs((pos.get(e.b) - pos.get(e.a)) - e.relMs) <= residualLimit);
+      if (kept.length < activeEdges.length) {
+        syncWarnings.push(`rejected ${activeEdges.length - kept.length} outlier sync edges (residual > ${residualLimit}ms)`);
+        activeEdges = kept; solve(activeEdges);
+      }
+      // Occurrence mode: re-centre on median clock correction (anchor's
+      // clock may be the outlier). Content offsets are legitimately huge.
+      if (syncMode === 'occurrence' && pos.size >= 3) {
+        const offsets = [...pos.entries()].map(([c, v]) => v - c.nominalStartMs).sort((a, b) => a - b);
+        const median = offsets[Math.floor(offsets.length / 2)];
+        if (Math.abs(median) >= 50) for (const [c, v] of pos) pos.set(c, v - median);
+      }
+      for (const cand of cands) {
+        const obs = bestObs.get(cand);
+        if (pos.has(cand)) {
+          const adj = Math.round(pos.get(cand));
+          cand.adjStartMs = adj;
+          cand.adjEndMs = adj + Math.round(cand.durSec * 1000);
+          cand.syncOffsetMs = adj - cand.nominalStartMs;
+          const myEdges = activeEdges.filter((e) => (e.a === cand || e.b === cand) && pos.has(e.a) && pos.has(e.b));
+          cand.syncVotes = myEdges.length;
+          cand.syncResidualMs = myEdges.length
+            ? round(mean(myEdges.map((e) => Math.abs((pos.get(e.b) - pos.get(e.a)) - e.relMs))), 1) : 0;
+          cand.syncConfidence = cand === anchor ? 1
+            : round(clamp(mean(myEdges.map((e) => e.res.confidence)) || obs?.confidence || 0, 0, 1));
+          cand.syncSecondPeak = obs?.secondPeak ?? null;
+          cand.syncOverlapSec = obs?.overlapSec ?? null;
+          cand.syncMethod = cand === anchor ? 'anchor' : 'audio-graph';
+        } else if (cand.usable && cand.hasTimestamp) {
+          cand.syncConfidence = obs?.confidence ?? 0;
+          cand.syncSecondPeak = obs?.secondPeak ?? null;
+          cand.syncOverlapSec = obs?.overlapSec ?? null;
+          cand.syncVotes = 0; cand.syncResidualMs = null;
+          cand.syncMethod = 'timestamp';
+        }
+      }
+      syncWarnings.push(`sync graph: ${pos.size}/${graphCands.length} angles placed, ${activeEdges.length} confident edges, mode=${syncMode}`);
+    } else {
+      syncWarnings.push('no sync-eligible angles (silent or untimestamped)');
+    }
+    // Bisect hook (demo only): force every sync offset to 0 to prove the
+    // span invariant below catches sequential-concat placement.
+    if (plan.debugForceSyncOffsetsZero === true && String(showId).startsWith('demo-')) {
+      for (const cand of cands) {
+        cand.adjStartMs = cand.nominalStartMs;
+        cand.adjEndMs = cand.nominalStartMs + Math.round(cand.durSec * 1000);
+        cand.syncOffsetMs = 0;
+      }
+      syncWarnings.push('DEBUG forceSyncOffsetsZero applied');
+    }
+    // NEVER silent concat. Content mode: an unsynced angle has no valid
+    // placement — exclude + report it; if that leaves <2 of many, fail the
+    // job loudly instead of splicing clips sequentially. Occurrence mode:
+    // timestamp placement is valid, but the fallback is flagged, not silent.
+    if (syncMode === 'content') {
+      const placed = cands.filter((c) => c.usable && (c.syncMethod === 'anchor' || c.syncMethod === 'audio-graph'));
+      for (const cand of cands) {
+        if (cand.usable && cand.syncMethod === 'timestamp') {
+          cand.usable = false;
+          cand.rejectedReason = `content sync failed (confidence ${cand.syncConfidence}, votes ${cand.syncVotes ?? 0})`;
+          syncWarnings.push(`excluded ${cand.clipId}: ${cand.rejectedReason}`);
+        }
+      }
+      if (!placed.length) throw new Error(`content sync failed for all angles; refusing sequential concat (${syncWarnings.join('; ')})`);
+      if (cands.length > 1 && placed.length < 2)
+        throw new Error(`content sync placed only ${placed.length}/${cands.length} angles; refusing sequential concat (${syncWarnings.join('; ')})`);
+    } else {
+      for (const cand of cands) {
+        if (cand.usable && cand.syncMethod === 'timestamp')
+          syncWarnings.push(`${cand.clipId} on timestamp placement (audio sync confidence ${cand.syncConfidence})`);
       }
     }
+
+    // Immutable Timeline: placements freeze here; partition/render read
+    // only this snapshot, so no later stage can drift a clip (the
+    // clips-vs-cuts confusion: clips are placed once, cuts are chosen
+    // intervals over the frozen timeline).
+    const timeline = Object.freeze(cands.filter((c) => c.usable).map((c) => Object.freeze({
+      clipId: c.clipId, startMs: c.adjStartMs, endMs: c.adjEndMs,
+      syncMethod: c.syncMethod, syncConfidence: c.syncConfidence,
+    })));
 
     /* ---- partition + edge trims ---- */
     const { shots, coveredSec, spanSec, gaps, minStartMs } = partitionTimeline(cands);
     if (!shots.length) throw new Error('no covered timeline to render');
+    // Span invariant (Claude CGC): with confident overlapping sync, the
+    // covered span must be << sum of clip durations. Span ~= sum means
+    // clips were concatenated sequentially, not synced — fail loudly.
+    const placedClips = timeline.filter((t) => t.syncMethod === 'anchor' || t.syncMethod === 'audio-graph');
+    const sumPlacedDurSec = placedClips.reduce((sum, t) => sum + (t.endMs - t.startMs) / 1000, 0);
+    const spanToSumRatio = sumPlacedDurSec > 0 ? round(spanSec / sumPlacedDurSec) : null;
+    if (syncMode === 'content' && placedClips.length > 1 && spanToSumRatio > 0.85) {
+      throw new Error(`sync invariant violated: span ${round(spanSec, 1)}s ~= sum of clip durations ${round(sumPlacedDurSec, 1)}s (ratio ${spanToSumRatio}); refusing sequential concat (${syncWarnings.join('; ')})`);
+    }
     const chosen = shots.map((shot, i) => {
       let { startMs, endMs } = shot;
       // Trim camera-handling edges at the film head/tail only — interior
@@ -799,9 +1148,9 @@ async function render(showId, plan, base, hash) {
     const useXfade = chosen.length > 1 && chosen.length <= 24;
     const videoParts = [], audioParts = [];
     for (const [i, shot] of chosen.entries()) {
-      const vPart = join(dir, `vpart${i}.mp4`), aPart = join(dir, `apart${i}.m4a`);
+      const vPart = join(dir, `vpart${i}.mp4`), aPart = join(dir, `apart${i}.wav`);
       scratch.push(vPart, aPart);
-      await renderPartVideo(shot.cand.file, shot.sourceStartSec, shot.durationSec, vPart);
+      await renderPartVideo(shot.cand.file, shot.sourceStartSec, shot.durationSec, vPart, shot.cand.probe);
       const midMs = (shot.timelineStartMs + shot.timelineEndMs) / 2;
       const backbone = cands.filter((c) => c.usable && !c.audio.silent && midMs >= c.adjStartMs && midMs < c.adjEndMs)
         .sort((a,b) => (b.breakdown?.audio ?? 0) - (a.breakdown?.audio ?? 0))[0] ?? shot.cand;
@@ -816,7 +1165,7 @@ async function render(showId, plan, base, hash) {
     const videoOnly = join(dir, 'video-only.mp4'); scratch.push(videoOnly);
     await ffmpeg(['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', vList, '-map', '0:v:0', '-c', 'copy', videoOnly]);
 
-    const mixed = join(dir, 'mixed.m4a'); scratch.push(mixed);
+    const mixed = join(dir, 'mixed.wav'); scratch.push(mixed);
     if (useXfade) {
       const inputs = audioParts.flatMap((p) => ['-i', p]);
       let graph = '', prev = '0:a';
@@ -827,24 +1176,48 @@ async function render(showId, plan, base, hash) {
       }
       graph += `[ax]atrim=start=${XFADE_SEC / 2}:duration=${totalDurSec},asetpts=N/SR/TB,apad,atrim=0:${totalDurSec}[aout]`;
       await ffmpeg(['-y', '-v', 'error', ...inputs, '-filter_complex', graph, '-map', '[aout]',
-        '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', mixed]);
+        '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', mixed]);
     } else if (audioParts.length === 1) {
       await ffmpeg(['-y', '-v', 'error', '-i', audioParts[0], '-af', `apad,atrim=0:${totalDurSec}`,
-        '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', mixed]);
+        '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', mixed]);
     } else {
       const aList = join(dir, 'alist.txt'); scratch.push(aList);
       writeFileSync(aList, audioParts.map((p) => `file '${p}'`).join('\n'));
       await ffmpeg(['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', aList, '-map', '0:a:0', '-c', 'copy', mixed]);
     }
     const finalAudio = join(dir, 'final-audio.m4a'); scratch.push(finalAudio);
-    const audioProcessing = await loudnormAudio(mixed, finalAudio);
+    // Static gain from the already-computed analysis envelope (target
+    // ~-14 LUFS via RMS, limiter catches peaks) replaces two-pass
+    // loudnorm, whose measure+apply at 192 kHz cost ~13% of render time
+    // and scales linearly with film length. Dynamics stay untouched.
+    let eSq = 0, eN = 0, ePeak = 0;
+    for (const shot of chosen) {
+      const bb = cands.find((c) => c.clipId === shot.audioClipId) ?? shot.cand;
+      const h0 = clamp(Math.round((shot.timelineStartMs - bb.adjStartMs) / 10), 0, bb.audio.rms.length);
+      const h1 = clamp(Math.round((shot.timelineEndMs - bb.adjStartMs) / 10), h0, bb.audio.rms.length);
+      for (let h = h0; h < h1; h++) { eSq += bb.audio.rms[h] ** 2; ePeak = Math.max(ePeak, bb.audio.peak[h]); eN++; }
+    }
+    const rmsDb = eN && eSq > 0 ? 10 * Math.log10(eSq / eN) : -20;
+    const gainDb = clamp(-17 - rmsDb, -12, 18); // RMS -17 dBFS ~= -14 LUFS for music
+    await ffmpeg(['-y', '-v', 'error', '-i', mixed,
+      '-af', `volume=${gainDb.toFixed(2)}dB,alimiter=limit=0.95,aresample=48000`,
+      '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2', finalAudio]);
+    const audioProcessing = `gain${gainDb >= 0 ? '+' : ''}${gainDb.toFixed(1)}dB+limiter`;
     await ffmpeg(['-y', '-v', 'error', '-i', videoOnly, '-i', finalAudio,
       '-map', '0:v:0', '-map', '1:a:0', '-t', String(totalDurSec), '-c', 'copy',
       '-movflags', '+faststart', filmPath(showId, hash)]);
 
     const fmt = JSON.parse((await exec('ffprobe', ['-v', 'error', '-show_entries', 'format=duration,size', '-of', 'json', filmPath(showId, hash)])).stdout).format;
     const analysis = {
-      pipelineVersion: PIPELINE_VERSION,
+      pipelineVersion: PIPELINE_VERSION, syncMode, syncWarnings, timeline,
+      // Clips (placed angles) vs cuts (chosen shots) are different things.
+      placedClipCount: placedClips.length, shotCount: chosen.length,
+      sumPlacedClipDurSec: round(sumPlacedDurSec, 1), spanToSumRatio,
+      // Coverage-aware: film = union of placed coverage, NOT the span all
+      // angles share and NOT the sum of clip durations.
+      unionCoverageSec: coveredSec,
+      allAnglesOverlapSec: (() => { const u = cands.filter((c) => c.usable);
+        return u.length ? round(Math.max(0, Math.min(...u.map((c) => c.adjEndMs)) - Math.max(...u.map((c) => c.adjStartMs))) / 1000, 1) : 0; })(),
       masterTimelineStartMs: minStartMs, coveredDurationSec: coveredSec, masterSpanSec: spanSec,
       gapCount: gaps.length, totalGapSec: round(gaps.reduce((s, g) => s + (g.endMs - g.startMs) / 1000, 0)),
       gaps: gaps.map((g) => ({ startMs: g.startMs, endMs: g.endMs, durationSec: round((g.endMs - g.startMs) / 1000) })),
@@ -856,7 +1229,7 @@ async function render(showId, plan, base, hash) {
         probe: c.probe, score: c.clipScore, appScore: c.appScore, scoreBreakdown: c.breakdown,
         sourceStartSec: c.startSec, sourceEndSec: c.endSec,
         nominalTimelineStartMs: c.nominalStartMs, adjustedTimelineStartMs: c.adjStartMs,
-        syncOffsetMs: c.syncOffsetMs, syncConfidence: c.syncConfidence, syncMethod: c.syncMethod,
+        syncOffsetMs: c.syncOffsetMs, syncConfidence: c.syncConfidence, syncMethod: c.syncMethod, syncSecondPeak: c.syncSecondPeak ?? null, syncOverlapSec: c.syncOverlapSec ?? null, syncVotes: c.syncVotes ?? 0, syncResidualMs: c.syncResidualMs ?? null,
         windows: c.windows.length > 1800
           ? c.windows.filter((_, i) => i % Math.ceil(c.windows.length / 1800) === 0) : c.windows,
       })),
@@ -889,7 +1262,7 @@ function planHash(showId, plan) {
     };
   });
   return createHash('sha256').update(JSON.stringify({
-    v: PIPELINE_VERSION, artist: plan.artist ?? null, cut: plan.cut ?? 'directors',
+    v: PIPELINE_VERSION, artist: plan.artist ?? null, cut: plan.cut ?? 'directors', syncMode: plan.syncMode ?? null,
     w: FILM_W, h: FILM_H, crf: FILM_CRF, segments,
   })).digest('hex').slice(0, 24);
 }
