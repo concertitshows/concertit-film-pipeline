@@ -38,7 +38,7 @@
  *  re-renders from re-uploaded angles, so nothing is lost permanently.
  */
 import { createServer } from 'node:http';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
@@ -46,7 +46,7 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const exec = promisify(execFile);
-export const PIPELINE_VERSION = '3.2.0-cinematic-cut'; // musical-event cinematic cutting, home/motif returns, timestamps+audio sync // render once on finalize, tap plays stored film URL
+export const PIPELINE_VERSION = '3.2.1-upload-progress'; // 3.2.0 cinematic cutting + atomic .part uploads, live upload bytes in film status, abort cleanup
 const PORT = Number(process.env.PORT ?? 8787);
 const DATA = process.env.DATA_DIR ?? join(process.cwd(), 'data');
 const MAX_CLIP_BYTES = 2 * 1024 * 1024 * 1024;
@@ -895,6 +895,25 @@ function planHash(showId, plan) {
 }
 
 const activeRenders = new Map(); // showId -> hash, this process only
+const activeUploads = new Map(); // `${showId}/${clipId}` -> {showId, clipId, bytes, totalBytes, startedAt}
+function uploadInfo(showId) {
+  // Dec 14 Mario 0/6: film status reported clipCount 0 / status none
+  // for the entire (long) upload because meta only exists after
+  // finalize — nobody could tell uploading from stuck. Always report
+  // stored clips + live in-flight upload bytes, meta or not.
+  let storedClipCount = 0, storedBytes = 0;
+  try {
+    for (const f of readdirSync(join(DATA, safe(showId)))) {
+      if (!f.endsWith('.mp4') || f.startsWith('directors-cut') || f.startsWith('vpart') || f === 'video-only.mp4') continue;
+      storedClipCount += 1;
+      try { storedBytes += statSync(join(DATA, safe(showId), f)).size; } catch { /* racing rename */ }
+    }
+  } catch { /* show dir not created yet */ }
+  const uploads = [...activeUploads.values()].filter((u) => u.showId === showId)
+    .map((u) => ({ clipId: u.clipId, bytes: u.bytes, totalBytes: u.totalBytes, startedAt: u.startedAt }));
+  return { storedClipCount, storedBytes, activeUploads: uploads,
+    uploadingBytes: uploads.reduce((s, u) => s + u.bytes, 0) };
+}
 
 
 /** Backend-first (Diego Dec 14): rendering is triggered by upload-complete/
@@ -903,23 +922,24 @@ const activeRenders = new Map(); // showId -> hash, this process only
  *  segments incl. clip bytes + render version): same clip set returns the
  *  stored film, no re-render, no re-upload. */
 function filmStatus(showId, base) {
+  const up = uploadInfo(showId);
   const m = loadMeta(showId);
-  if (!m) return { status: 'none', showId, filmUrl: null, jobHash: null, clipCount: 0, durationSec: null };
+  if (!m) return { status: 'none', showId, filmUrl: null, jobHash: null, clipCount: 0, durationSec: null, ...up };
   const file = filmFileOf(showId, m);
   const clipCount = m.clipCount ?? m.clipIds?.length ?? m.fanAngles ?? 0;
   if (m.stage === 'ready' && existsSync(file)) return {
     status: 'ready', showId, filmUrl: `${base}/films/${safe(showId)}/${safe(m.hash)}.mp4`,
     jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: m.durationSec ?? null,
-    sizeBytes: m.sizeBytes ?? null, renderedAt: m.renderedAt ?? null, pipelineVersion: m.pipelineVersion ?? PIPELINE_VERSION };
+    sizeBytes: m.sizeBytes ?? null, renderedAt: m.renderedAt ?? null, pipelineVersion: m.pipelineVersion ?? PIPELINE_VERSION, ...up };
   if (m.stage === 'ready') return { status: 'failed', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount,
-    clipIds: m.clipIds ?? [], durationSec: null, error: 'stored film missing after server restart (ephemeral disk); retry re-renders from uploaded clips if present' };
+    clipIds: m.clipIds ?? [], durationSec: null, error: 'stored film missing after server restart (ephemeral disk); retry re-renders from uploaded clips if present', ...up };
   if (m.stage === 'splicing') {
-    if (activeRenders.has(showId)) return { status: 'running', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: null };
+    if (activeRenders.has(showId)) return { status: 'running', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: null, ...up };
     return { status: 'failed', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: null,
-      error: 'render interrupted by server restart; retry resumes' };
+      error: 'render interrupted by server restart; retry resumes', ...up };
   }
-  if (m.stage === 'failed') return { status: 'failed', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: null, error: m.error ?? 'render failed' };
-  return { status: 'pending', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: null };
+  if (m.stage === 'failed') return { status: 'failed', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: null, error: m.error ?? 'render failed', ...up };
+  return { status: 'pending', showId, filmUrl: null, jobHash: m.hash ?? null, clipCount, clipIds: m.clipIds ?? [], durationSec: null, ...up };
 }
 function startRender(showId, plan, base, res, { retryOnly = false } = {}) {
   const hash = planHash(showId, plan);
@@ -957,11 +977,42 @@ export function createFilmServer() {
     if (req.method === 'PUT' && seg[0] === 'jobs' && seg[2] === 'clips' && seg.length === 4) {
       if (!safe(seg[1]) || !safe(seg[3])) return json(res, 422, { error: 'invalid show/clip id' });
       const dest = clipPath(seg[1], seg[3]); mkdirSync(join(DATA, safe(seg[1])), { recursive: true });
-      let bytes = 0; const out = createWriteStream(dest);
-      req.on('data', (c) => { bytes += c.length; if (bytes > MAX_CLIP_BYTES) req.destroy(); });
+      // Atomic upload (Dec 14 Mario): write to .part, rename only on
+      // complete receipt. Previously bytes went straight to the final
+      // .mp4, so an aborted/stalled upload left a partial file that
+      // the resume check (bytes>0, size unknown for recovered clips)
+      // counted as a complete angle. Track live bytes for film status.
+      const part = `${dest}.part`;
+      const totalBytes = Number(req.headers['content-length']) || null;
+      const key = `${seg[1]}/${seg[3]}`;
+      const rec = { showId: seg[1], clipId: seg[3], bytes: 0, totalBytes, startedAt: new Date().toISOString() };
+      activeUploads.set(key, rec);
+      let bytes = 0, settled = false;
+      const out = createWriteStream(part);
+      const fail = (code, error) => {
+        if (settled) return; settled = true;
+        activeUploads.delete(key);
+        try { out.destroy(); } catch { /* already closed */ }
+        try { rmSync(part, { force: true }); } catch { /* partial cleanup */ }
+        if (!res.destroyed && !res.writableEnded) json(res, code, { error });
+      };
+      req.on('data', (c) => {
+        bytes += c.length; rec.bytes = bytes;
+        if (bytes > MAX_CLIP_BYTES) { fail(413, 'clip too large'); req.destroy(); }
+      });
+      req.on('aborted', () => fail(499, 'upload aborted by client'));
+      req.on('error', (e) => fail(500, String(e)));
+      out.on('error', (e) => fail(500, String(e)));
+      out.on('finish', () => {
+        if (settled) return;
+        if (totalBytes != null && bytes !== totalBytes)
+          return fail(422, `incomplete upload: ${bytes}/${totalBytes} bytes`);
+        settled = true; activeUploads.delete(key);
+        try { renameSync(part, dest); } catch (e) { return json(res, 500, { error: String(e) }); }
+        console.log(`upload complete ${key} ${bytes} bytes`);
+        json(res, 200, { ok: true, clipId: seg[3], bytes });
+      });
       req.pipe(out);
-      out.on('finish', () => json(res, 200, { ok: true, clipId: seg[3], bytes }));
-      out.on('error', (e) => json(res, 500, { error: String(e) }));
       return;
     }
     if (req.method === 'GET' && seg[0] === 'shows' && seg[2] === 'film' && seg.length === 3) {
