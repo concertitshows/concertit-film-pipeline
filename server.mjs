@@ -46,14 +46,22 @@ import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { AuthStore, RateLimiter, loadPepper, logHash, makeLogger, safeEqual } from './security.mjs';
 import { pathToFileURL } from 'node:url';
 
 const exec = promisify(execFile);
-export const PIPELINE_VERSION = '3.5.1-mel-gcc-sync'; // fast render + all-pairs graph + mel-FFT coarse / GCC-PHAT fine + immutable timeline + span invariant
+export const PIPELINE_VERSION = '3.7.0-master-audio-group-pass'; // fast render + all-pairs graph + mel-FFT coarse / GCC-PHAT fine + immutable timeline + span invariant
 const PORT = Number(process.env.PORT ?? 8787);
 const DATA = process.env.DATA_DIR ?? join(process.cwd(), 'data');
-const MAX_CLIP_BYTES = 2 * 1024 * 1024 * 1024;
+const MAX_CLIP_BYTES = clampInt(process.env.MAX_CLIP_BYTES, 1024*1024*1024, 1024*1024, 4*1024*1024*1024);
+const AUTH_MODE = ['off','optional','enforce'].includes(process.env.AUTH_MODE) ? process.env.AUTH_MODE : 'optional'; // optional = Mario-safe; enforce before pilot
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? '';
+const CORS_ORIGINS = (process.env.CORS_ORIGINS ?? '').split(',').map(x=>x.trim()).filter(Boolean);
+const FFMPEG_TIMEOUT_MS = clampInt(process.env.FFMPEG_TIMEOUT_MS, 600000, 5000, 3600000);
+const RATE = { api: clampInt(process.env.RATE_API_PER_MIN,300,10,100000), upload: clampInt(process.env.RATE_UPLOAD_PER_HOUR,60,1,100000),
+  render: clampInt(process.env.RATE_RENDER_PER_HOUR,30,1,100000), redeemFail: clampInt(process.env.RATE_REDEEM_FAIL_15MIN,8,1,100000),
+  download: clampInt(process.env.RATE_DOWNLOAD_PER_HOUR,120,1,100000) };
 const FILM_W = clampInt(process.env.FILM_WIDTH, 720, 144, 2160);
 const FILM_H = clampInt(process.env.FILM_HEIGHT, 1280, 144, 3840);
 const FILM_CRF = clampInt(process.env.FILM_CRF, 22, 16, 32);
@@ -66,6 +74,11 @@ const SYNC_SEARCH_MS = 3000;
 const ENVELOPE_HZ = 100; // 10 ms onset-envelope hop
 
 mkdirSync(DATA, { recursive: true });
+const authStore = new AuthStore(DATA, loadPepper(DATA));
+const limiter = new RateLimiter();
+const log = makeLogger(process.env.LOG_SALT ?? 'concertit');
+if (AUTH_MODE !== 'enforce') log('warn','auth_not_enforced',{mode:AUTH_MODE,msg:'set AUTH_MODE=enforce before pilot'});
+if (!ADMIN_TOKEN) log('warn','admin_token_unset',{msg:'admin endpoints disabled until ADMIN_TOKEN set'});
 const safe = (s) => String(s ?? '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
 const clipPath = (show, clip) => join(DATA, safe(show), `${safe(clip)}.mp4`);
 const filmPath = (show, hash) => join(DATA, safe(show), hash ? `directors-cut-${safe(hash)}.mp4` : 'directors-cut.mp4');
@@ -84,34 +97,53 @@ function loadMeta(show) {
   catch { return null; }
 }
 function saveMeta(show, m) { mkdirSync(join(DATA, safe(show)), { recursive: true }); jobs.set(show, m); writeFileSync(metaPath(show), JSON.stringify(m, null, 2)); }
-const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }).end(JSON.stringify(obj)); };
+const securityHeaders = (req) => {
+  const origin = req?.headers?.origin;
+  const h = { 'X-Content-Type-Options':'nosniff', 'X-Frame-Options':'DENY', 'Referrer-Policy':'no-referrer',
+    'Cross-Origin-Resource-Policy':'same-site', 'Cache-Control':'no-store',
+    'Strict-Transport-Security':'max-age=31536000; includeSubDomains',
+    'Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'" };
+  if (origin && (CORS_ORIGINS.includes('*') || CORS_ORIGINS.includes(origin))) h['Access-Control-Allow-Origin'] = CORS_ORIGINS.includes('*') ? '*' : origin;
+  return h;
+};
+const json = (res, code, obj, req) => { if(!res.headersSent) res.writeHead(code, { 'Content-Type': 'application/json', ...securityHeaders(req ?? res.req) }).end(JSON.stringify(obj)); };
 
 /** Run ffmpeg, streaming stdout chunks to onChunk. Bounded memory. */
+const hardenFfmpeg = (args) => ['-nostdin','-protocol_whitelist','file,pipe,concat,lavfi', ...args];
 function ffmpegStream(args, onChunk) {
   return new Promise((resolve, reject) => {
-    const p = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = spawn('ffmpeg', hardenFfmpeg(args), { stdio: ['ignore', 'pipe', 'pipe'] });
+    const killer = setTimeout(() => { try{p.kill('SIGKILL');}catch{} }, FFMPEG_TIMEOUT_MS);
     let err = '';
     p.stdout.on('data', onChunk);
     p.stderr.on('data', (c) => { err = (err + c).slice(-4000); });
-    p.on('error', reject);
-    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}: ${err.slice(-600)}`))));
+    p.on('error', (e)=>{clearTimeout(killer);reject(e);});
+    p.on('close', (code) => { clearTimeout(killer); code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}: ${err.slice(-600)}`)); });
   });
 }
 async function ffmpeg(args) {
-  try { return await exec('ffmpeg', args, { maxBuffer: 16 * 1024 * 1024 }); }
+  try { return await exec('ffmpeg', hardenFfmpeg(args), { maxBuffer: 16 * 1024 * 1024, timeout: FFMPEG_TIMEOUT_MS, killSignal: 'SIGKILL' }); }
   catch (e) { throw new Error(`ffmpeg failed: ${String(e.stderr ?? e.message).slice(-600)}`); }
 }
 
 /* ------------------------------------------------------------------ probe */
 async function probe(file) {
-  const { stdout } = await exec('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file],
-    { maxBuffer: 4 * 1024 * 1024 });
+  const { stdout } = await exec('ffprobe', ['-v', 'error', '-protocol_whitelist','file,pipe', '-show_streams', '-show_format', '-of', 'json', file],
+    { maxBuffer: 4 * 1024 * 1024, timeout: 60000, killSignal:'SIGKILL' });
   const data = JSON.parse(stdout);
   const v = (data.streams ?? []).find((s) => s.codec_type === 'video');
   const a = (data.streams ?? []).find((s) => s.codec_type === 'audio');
   if (!v) throw new Error('no video stream');
   const fpsOf = (r) => { const [n, d] = String(r ?? '').split('/').map(Number); return d ? n / d : (Number(r) || 0); };
   const durationSec = Number(data.format?.duration ?? v.duration ?? 0);
+  // Hostile-media allowlist (Claude P0): containers/codecs/dimensions only.
+  const fmt = String(data.format?.format_name ?? '');
+  if (!/(^|,)(mov|mp4|m4a|3gp|3g2|mj2)(,|$)/.test(fmt)) throw new Error(`rejected container ${fmt||'unknown'}`);
+  if (!['h264','hevc','mpeg4'].includes(v.codec_name)) throw new Error(`rejected video codec ${v.codec_name}`);
+  if (a && !['aac','mp3','pcm_s16le','pcm_s24le','alac'].includes(a.codec_name)) throw new Error(`rejected audio codec ${a.codec_name}`);
+  if ((data.streams ?? []).length > 4 || (data.streams ?? []).some((x)=>['attachment','data','subtitle'].includes(x.codec_type)))
+    throw new Error('rejected extra/attachment streams');
+  if ((v.width??0) > 4096 || (v.height??0) > 4096 || durationSec > 6*3600) throw new Error('rejected dimensions/duration');
   return {
     width: v.width ?? 0, height: v.height ?? 0, codec: v.codec_name ?? null,
     fps: round(fpsOf(v.avg_frame_rate) || fpsOf(v.r_frame_rate), 2),
@@ -828,9 +860,9 @@ async function renderPartAudio(src, cand, startSec, durSec, extSec, fadeEdges, o
 async function loudnormAudio(mixed, out) {
   let measured = null;
   try {
-    const { stderr } = await exec('ffmpeg', ['-v', 'info', '-i', mixed,
-      '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json', '-f', 'null', '-'],
-      { maxBuffer: 4 * 1024 * 1024 }).catch((e) => ({ stderr: String(e.stderr ?? '') }));
+    const { stderr } = await exec('ffmpeg', hardenFfmpeg(['-v', 'info', '-i', mixed,
+      '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json', '-f', 'null', '-']),
+      { maxBuffer: 4 * 1024 * 1024, timeout: FFMPEG_TIMEOUT_MS, killSignal:'SIGKILL' }).catch((e) => ({ stderr: String(e.stderr ?? '') }));
     const m = stderr.match(/\{\s*"input_i"[\s\S]*?\}/);
     if (m) measured = JSON.parse(m[0]);
   } catch { /* fall through */ }
@@ -1145,21 +1177,52 @@ async function render(showId, plan, base, hash) {
     const totalDurSec = round(chosen.reduce((s, x) => s + x.durationSec, 0));
 
     /* ---- render parts sequentially (bounded memory) ---- */
-    const useXfade = chosen.length > 1 && chosen.length <= 24;
+    // CONTINUOUS MASTER AUDIO (Claude lead, Diego's 2 skips): audio does
+    // NOT follow video cuts. One primary backbone (best audio x coverage)
+    // carries the whole film; only where it doesn't cover does a fill
+    // angle take over, crossfaded 80ms equal-power at that boundary only.
+    // Per-shot backbone switching + xfade at every cut = audible skips.
+    const audioCands = cands.filter((c) => c.usable && !c.audio.silent);
+    const coverSec = (c) => chosen.reduce((sum, sh) => {
+      const a = Math.max(sh.timelineStartMs, c.adjStartMs), b = Math.min(sh.timelineEndMs, c.adjEndMs);
+      return sum + Math.max(0, b - a) / 1000; }, 0);
+    const primary = [...audioCands].sort((a,b) =>
+      ((b.breakdown?.audio ?? 0) * Math.sqrt(coverSec(b) + 1)) -
+      ((a.breakdown?.audio ?? 0) * Math.sqrt(coverSec(a) + 1)))[0] ?? null;
+    for (const shot of chosen) {
+      const midMs = (shot.timelineStartMs + shot.timelineEndMs) / 2;
+      const covers = (c) => c && shot.timelineStartMs >= c.adjStartMs && shot.timelineEndMs <= c.adjEndMs;
+      const backbone = covers(primary) ? primary
+        : audioCands.filter((c) => midMs >= c.adjStartMs && midMs < c.adjEndMs)
+            .sort((a,b) => (b.breakdown?.audio ?? 0) - (a.breakdown?.audio ?? 0))[0] ?? shot.cand;
+      shot.audioClipId = backbone.clipId; shot._backbone = backbone;
+    }
+    // Merge consecutive shots on same backbone + contiguous timeline into
+    // ONE audio span: no splice at all inside a span.
+    const audioSpans = [];
+    for (const shot of chosen) {
+      const last = audioSpans[audioSpans.length - 1];
+      if (last && last.backbone === shot._backbone && Math.abs(last.timelineEndMs - shot.timelineStartMs) < 2) {
+        last.timelineEndMs = shot.timelineEndMs; last.durationSec = round(last.durationSec + shot.durationSec);
+      } else audioSpans.push({ backbone: shot._backbone, timelineStartMs: shot.timelineStartMs,
+        timelineEndMs: shot.timelineEndMs, durationSec: shot.durationSec });
+    }
+    const useXfade = audioSpans.length > 1 && audioSpans.length <= 24;
     const videoParts = [], audioParts = [];
     for (const [i, shot] of chosen.entries()) {
-      const vPart = join(dir, `vpart${i}.mp4`), aPart = join(dir, `apart${i}.wav`);
-      scratch.push(vPart, aPart);
+      const vPart = join(dir, `vpart${i}.mp4`); scratch.push(vPart);
       await renderPartVideo(shot.cand.file, shot.sourceStartSec, shot.durationSec, vPart, shot.cand.probe);
-      const midMs = (shot.timelineStartMs + shot.timelineEndMs) / 2;
-      const backbone = cands.filter((c) => c.usable && !c.audio.silent && midMs >= c.adjStartMs && midMs < c.adjEndMs)
-        .sort((a,b) => (b.breakdown?.audio ?? 0) - (a.breakdown?.audio ?? 0))[0] ?? shot.cand;
-      shot.audioClipId = backbone.clipId;
-      const audioSrcStart = backbone.startSec + (shot.timelineStartMs - backbone.adjStartMs) / 1000;
-      await renderPartAudio(backbone.file, backbone, audioSrcStart, shot.durationSec,
-        useXfade ? XFADE_SEC / 2 : 0, !useXfade && chosen.length > 1, aPart);
-      videoParts.push(vPart); audioParts.push(aPart);
+      videoParts.push(vPart);
     }
+    for (const [i, span] of audioSpans.entries()) {
+      const aPart = join(dir, `apart${i}.wav`); scratch.push(aPart);
+      const bb = span.backbone;
+      const audioSrcStart = bb.startSec + (span.timelineStartMs - bb.adjStartMs) / 1000;
+      await renderPartAudio(bb.file, bb, audioSrcStart, span.durationSec,
+        useXfade ? XFADE_SEC / 2 : 0, !useXfade && audioSpans.length > 1, aPart);
+      audioParts.push(aPart);
+    }
+    const audioSwitches = Math.max(0, audioSpans.length - 1);
     const vList = join(dir, 'vlist.txt'); scratch.push(vList);
     writeFileSync(vList, videoParts.map((p) => `file '${p}'`).join('\n'));
     const videoOnly = join(dir, 'video-only.mp4'); scratch.push(videoOnly);
@@ -1171,7 +1234,7 @@ async function render(showId, plan, base, hash) {
       let graph = '', prev = '0:a';
       for (let i = 1; i < audioParts.length; i++) {
         const out = i === audioParts.length - 1 ? 'ax' : `a${i}`;
-        graph += `[${prev}][${i}:a]acrossfade=d=${XFADE_SEC}:c1=tri:c2=tri[${out}];`;
+        graph += `[${prev}][${i}:a]acrossfade=d=${XFADE_SEC}:c1=qsin:c2=qsin[${out}];`;
         prev = out;
       }
       graph += `[ax]atrim=start=${XFADE_SEC / 2}:duration=${totalDurSec},asetpts=N/SR/TB,apad,atrim=0:${totalDurSec}[aout]`;
@@ -1204,10 +1267,10 @@ async function render(showId, plan, base, hash) {
       '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2', finalAudio]);
     const audioProcessing = `gain${gainDb >= 0 ? '+' : ''}${gainDb.toFixed(1)}dB+limiter`;
     await ffmpeg(['-y', '-v', 'error', '-i', videoOnly, '-i', finalAudio,
-      '-map', '0:v:0', '-map', '1:a:0', '-t', String(totalDurSec), '-c', 'copy',
+      '-map', '0:v:0', '-map', '1:a:0', '-map_metadata', '-1', '-map_chapters', '-1', '-t', String(totalDurSec), '-c', 'copy',
       '-movflags', '+faststart', filmPath(showId, hash)]);
 
-    const fmt = JSON.parse((await exec('ffprobe', ['-v', 'error', '-show_entries', 'format=duration,size', '-of', 'json', filmPath(showId, hash)])).stdout).format;
+    const fmt = JSON.parse((await exec('ffprobe', ['-v','error','-protocol_whitelist','file,pipe','-show_entries','format=duration,size','-of','json', filmPath(showId, hash)], {timeout:60000,killSignal:'SIGKILL'})).stdout).format;
     const analysis = {
       pipelineVersion: PIPELINE_VERSION, syncMode, syncWarnings, timeline,
       // Clips (placed angles) vs cuts (chosen shots) are different things.
@@ -1221,7 +1284,7 @@ async function render(showId, plan, base, hash) {
       masterTimelineStartMs: minStartMs, coveredDurationSec: coveredSec, masterSpanSec: spanSec,
       gapCount: gaps.length, totalGapSec: round(gaps.reduce((s, g) => s + (g.endMs - g.startMs) / 1000, 0)),
       gaps: gaps.map((g) => ({ startMs: g.startMs, endMs: g.endMs, durationSec: round((g.endMs - g.startMs) / 1000) })),
-      audioCrossfadeSec: useXfade ? XFADE_SEC : 0, audioProcessing,
+      audioCrossfadeSec: useXfade ? XFADE_SEC : 0, audioProcessing, audioSwitches, audioSpanCount: audioSpans.length, masterAudioClipId: primary?.clipId ?? null,
       maxSimultaneousAngles: Math.max(0, ...chosen.map((sh) => cands.filter((c)=>c.usable && sh.timelineStartMs>=c.adjStartMs && sh.timelineStartMs<c.adjEndMs).length)),
       multiAngleCoverageSec: round(chosen.filter((sh)=>cands.filter((c)=>c.usable && sh.timelineStartMs>=c.adjStartMs && sh.timelineStartMs<c.adjEndMs).length>1).reduce((a,sh)=>a+sh.durationSec,0)),
       clips: cands.map((c) => ({
@@ -1331,23 +1394,128 @@ function startRender(showId, plan, base, res, { retryOnly = false } = {}) {
     .catch((e) => saveMeta(showId, { stage: 'failed', status: 'failed', showId, hash, jobHash: hash, pipelineVersion: PIPELINE_VERSION, clipCount: clipIds.length, clipIds, plan, error: String(e.message ?? e) }))
     .finally(() => activeRenders.delete(showId));
 }
-const readJsonBody = (req, cb) => { let body=''; req.on('data',(c)=>{body+=c; if(body.length>2*1024*1024) req.destroy();}); req.on('end',()=>cb(body)); };
+const MAX_JSON_BYTES = 256 * 1024;
+const readJsonBody = (req, cb) => { let body='', over=false;
+  req.on('data',(c)=>{ body+=c; if(body.length>MAX_JSON_BYTES && !over){ over=true; cb(null, new Error('body too large')); req.destroy(); }});
+  req.on('end',()=>{ if(!over) cb(body); }); };
+const clientIp = (req) => String(req.headers['x-forwarded-for'] ?? req.socket?.remoteAddress ?? '').split(',')[0].trim();
+const bearer = (req) => { const h = String(req.headers.authorization ?? ''); return h.startsWith('Bearer ') ? h.slice(7).trim() : null; };
+const isAdmin = (req) => Boolean(ADMIN_TOKEN) && safeEqual(bearer(req) ?? '', ADMIN_TOKEN);
+const ROLES = { viewer:1, attendee:2, organizer:3 };
+/** Returns true if allowed. Optional mode: no token = allowed (Mario),
+ * present-but-invalid/wrong-show token = rejected. Enforce: token required
+ * except demo-* shows. Admin always allowed. */
+function authorize(req, res, showId, minRole='viewer') {
+  if (isAdmin(req)) return true;
+  const token = bearer(req);
+  if (!token) {
+    if (AUTH_MODE === 'enforce' && !String(showId).startsWith('demo-')) { json(res,401,{error:'unauthorized'},req); return false; }
+    return true;
+  }
+  const auth = authStore.authenticate(token);
+  if (!auth || auth.showId !== showId || (ROLES[auth.role]??0) < (ROLES[minRole]??1)) { json(res,401,{error:'unauthorized'},req); return false; }
+  req.auth = auth; return true;
+}
+function rate(req, res, kind, limit, windowMs, extra='') {
+  const r = limiter.check(`${kind}:${logHash(clientIp(req))}:${extra}`, limit, windowMs);
+  if (!r.ok) { res.setHeader('Retry-After', String(r.retryAfterSec)); json(res,429,{error:'rate_limited',retryAfterSec:r.retryAfterSec},req); return false; }
+  return true;
+}
+const isMp4Family = (file) => { try { const b = readFileSync(file).subarray(4,12).toString('latin1');
+  return b.startsWith('ftyp') && /(isom|iso2|mp41|mp42|avc1|dash|M4V |M4A |qt  |3gp)/.test(b.slice(4)); } catch { return false; } };
 
 export function createFilmServer() {
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
+    const started = Date.now(); const requestId = randomBytes(8).toString('hex');
+    res.req = req; res.setHeader('X-Request-Id', requestId);
+    res.on('finish', () => log('info','http',{requestId,method:req.method,path:new URL(req.url,'http://x').pathname,
+      status:res.statusCode,ms:Date.now()-started,ip:logHash(clientIp(req),process.env.LOG_SALT??'')}));
     const url = new URL(req.url, 'http://x');
     const base = `${req.headers['x-forwarded-proto'] ?? 'http'}://${req.headers.host}`;
-    const seg = url.pathname.split('/').filter(Boolean);
-    if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,PUT,POST', 'Access-Control-Allow-Headers': 'Content-Type,Range' }).end(); return; }
+    const seg = url.pathname.split('/').filter(Boolean).map((x)=>{try{return decodeURIComponent(x);}catch{return x;}});
+    if (req.method === 'OPTIONS') { res.writeHead(204, { ...securityHeaders(req), 'Access-Control-Allow-Methods': 'GET,PUT,POST', 'Access-Control-Allow-Headers': 'Content-Type,Range,Authorization' }).end(); return; }
+    if (!rate(req,res,'api',RATE.api,60e3)) return;
+    /* ---- Phase A auth: one-time codes + opaque sessions ---- */
+    if (req.method === 'POST' && url.pathname === '/v1/admin/code-batches') {
+      if (!isAdmin(req)) return json(res,401,{error:'unauthorized'},req);
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        try { const b=JSON.parse(body||'{}'); if(!safe(b.showId)) return json(res,422,{error:'showId required'},req);
+          const codes=authStore.createCodeBatch({showId:b.showId,count:b.count,role:['viewer','attendee','organizer'].includes(b.role)?b.role:'viewer',expiresAt:b.expiresAt??null,batchLabel:b.batchLabel??null});
+          log('info','code_batch_created',{showId:b.showId,count:codes.length});
+          return json(res,201,{showId:b.showId,count:codes.length,codes,note:'plaintext shown once; store securely'},req);
+        } catch { return json(res,422,{error:'invalid json'},req); } });
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/admin/tokens') {
+      if (!isAdmin(req)) return json(res,401,{error:'unauthorized'},req);
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        try { const b=JSON.parse(body||'{}'); if(!safe(b.showId)) return json(res,422,{error:'showId required'},req);
+          const out=authStore.issueDirectToken({showId:b.showId,role:['viewer','attendee','organizer'].includes(b.role)?b.role:'attendee',deviceId:b.deviceId??null});
+          return json(res,201,{sessionToken:out.sessionToken,expiresAt:out.expiresAt,entitlementId:out.entitlement.id,showId:b.showId,role:out.entitlement.role},req);
+        } catch { return json(res,422,{error:'invalid json'},req); } });
+    }
+    if (req.method === 'POST' && seg[0]==='v1' && seg[1]==='admin' && seg[2]==='entitlements' && seg[4]==='revoke') {
+      if (!isAdmin(req)) return json(res,401,{error:'unauthorized'},req);
+      return json(res, authStore.revokeEntitlement(seg[3])?200:404, {ok:true}, req);
+    }
+    if (req.method === 'POST' && seg[0]==='v1' && seg[1]==='admin' && seg[2]==='shows' && seg[4]==='revoke-all') {
+      if (!isAdmin(req)) return json(res,401,{error:'unauthorized'},req);
+      return json(res,200,{ok:true,epoch:authStore.bumpShowEpoch(seg[3])},req);
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/entitlements/redeem') {
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        let b; try { b=JSON.parse(body||'{}'); } catch { return json(res,422,{error:'invalid_or_used'},req); }
+        const out=authStore.redeem(b.code, b.deviceId??null);
+        if (!out) { // failure-only limiting: venue NAT successes unaffected
+          if (!rate(req,res,'redeem-fail',RATE.redeemFail,15*60e3)) return;
+          log('warn','redeem_failed',{ip:logHash(clientIp(req),process.env.LOG_SALT??'')});
+          return json(res,422,{error:'invalid_or_used'},req); }
+        log('info','redeem_ok',{showId:out.entitlement.showId,role:out.entitlement.role});
+        return json(res,201,{sessionToken:out.sessionToken,expiresAt:out.expiresAt,entitlementId:out.entitlement.id,showId:out.entitlement.showId,role:out.entitlement.role},req); });
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/me') {
+      const auth=authStore.authenticate(bearer(req)??'');
+      return auth ? json(res,200,auth,req) : json(res,401,{error:'unauthorized'},req);
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/admin/group-passes') {
+      if (!isAdmin(req)) return json(res,401,{error:'unauthorized'},req);
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        try { const b=JSON.parse(body||'{}'); if(!safe(b.showId)) return json(res,422,{error:'showId required'},req);
+          const out=authStore.createGroupPass({showId:b.showId,seats:b.seats,role:['viewer','attendee'].includes(b.role)?b.role:'viewer',ownerDeviceId:b.deviceId??null});
+          return json(res,201,{groupPass:out.groupPass,inviteToken:out.inviteToken,sessionToken:out.sessionToken,expiresAt:out.expiresAt,entitlementId:out.entitlement.id},req);
+        } catch { return json(res,422,{error:'invalid json'},req); } });
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/group-invites/claim') {
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        let b; try { b=JSON.parse(body||'{}'); } catch { return json(res,422,{error:'invalid_or_used'},req); }
+        const out=authStore.claimGroupSeat(b.inviteToken, b.deviceId??null);
+        if (!out) { if (!rate(req,res,'redeem-fail',RATE.redeemFail,15*60e3)) return;
+          return json(res,422,{error:'invalid_or_used'},req); }
+        if (out.error) return json(res,409,{error:out.error},req);
+        return json(res,201,{sessionToken:out.sessionToken,expiresAt:out.expiresAt,entitlementId:out.entitlement.id,showId:out.entitlement.showId,role:out.entitlement.role,groupPass:out.groupPass,seatId:out.seatId},req); });
+    }
+    if (req.method === 'POST' && seg[0]==='v1' && seg[1]==='group-passes' && seg[3]==='rotate-invite') {
+      const auth=authStore.authenticate(bearer(req)??''); if(!auth) return json(res,401,{error:'unauthorized'},req);
+      const out=authStore.rotateGroupInvite(seg[2], auth.entitlementId);
+      return out ? json(res,200,out,req) : json(res,404,{error:'not_found'},req);
+    }
+    if (req.method === 'POST' && seg[0]==='v1' && seg[1]==='group-passes' && seg[3]==='seats' && seg[5]==='release') {
+      const auth=authStore.authenticate(bearer(req)??''); if(!auth) return json(res,401,{error:'unauthorized'},req);
+      const out=authStore.releaseGroupSeat(seg[2], seg[4], auth.entitlementId);
+      return out ? json(res,200,out,req) : json(res,404,{error:'not_found'},req);
+    }
     if (req.method === 'GET' && url.pathname === '/health')
-      return json(res, 200, { ok: true, service: 'concertit-film-pipeline', pipelineVersion: PIPELINE_VERSION, width: FILM_W, height: FILM_H });
+      return json(res, 200, { ok: true, service: 'concertit-film-pipeline', pipelineVersion: PIPELINE_VERSION, width: FILM_W, height: FILM_H, authMode: AUTH_MODE }, req);
     if (req.method === 'GET' && seg[0] === 'jobs' && seg[2] === 'clips' && seg.length === 4) {
+      if (!authorize(req,res,seg[1],'attendee')) return;
       // Resume check: app skips re-uploading angles the worker already has.
       const f = clipPath(seg[1], seg[3]);
       if (!existsSync(f)) return json(res, 404, { ok: false, bytes: 0 });
       return json(res, 200, { ok: true, clipId: seg[3], bytes: statSync(f).size });
     }
     if (req.method === 'PUT' && seg[0] === 'jobs' && seg[2] === 'clips' && seg.length === 4) {
+      if (!authorize(req,res,seg[1],'attendee')) return;
+      if (!rate(req,res,'upload',RATE.upload,3600e3,seg[1])) return;
+      if (Number(req.headers['content-length']) > MAX_CLIP_BYTES) return json(res,413,{error:'clip too large'},req);
       if (!safe(seg[1]) || !safe(seg[3])) return json(res, 422, { error: 'invalid show/clip id' });
       const dest = clipPath(seg[1], seg[3]); mkdirSync(join(DATA, safe(seg[1])), { recursive: true });
       // Atomic upload (Dec 14 Mario): write to .part, rename only on
@@ -1380,20 +1548,24 @@ export function createFilmServer() {
         if (settled) return;
         if (totalBytes != null && bytes !== totalBytes)
           return fail(422, `incomplete upload: ${bytes}/${totalBytes} bytes`);
+        if (!isMp4Family(part)) return fail(415, 'unsupported media container');
         settled = true; activeUploads.delete(key);
         try { renameSync(part, dest); } catch (e) { return json(res, 500, { error: String(e) }); }
-        console.log(`upload complete ${key} ${bytes} bytes`);
+        log('info','upload_complete',{showId:seg[1],clipId:seg[3],bytes});
         json(res, 200, { ok: true, clipId: seg[3], bytes });
       });
       req.pipe(out);
       return;
     }
     if (req.method === 'GET' && seg[0] === 'shows' && seg[2] === 'film' && seg.length === 3) {
+      if (!authorize(req,res,seg[1],'viewer')) return;
       return json(res, 200, filmStatus(seg[1], base)); // tap-to-play: read only, never renders
     }
     if (req.method === 'POST' && seg[0] === 'shows' && seg.length === 3 && seg[2] === 'finalize') {
+      if (!authorize(req,res,seg[1],'attendee')) return;
+      if (!rate(req,res,'render',RATE.render,3600e3,seg[1])) return;
       readJsonBody(req, (body) => { try {
-        const plan = JSON.parse(body || '{}'); plan.showId = seg[1];
+        const plan = JSON.parse(body || '{}'); if(!body && body!=='' ) return json(res,413,{error:'body too large'},req); plan.showId = seg[1];
         if (!safe(plan.showId) || !Array.isArray(plan.segments) || !plan.segments.length)
           return json(res, 422, { error: 'segments required' });
         startRender(plan.showId, plan, base, res);
@@ -1401,6 +1573,8 @@ export function createFilmServer() {
       return;
     }
     if (req.method === 'POST' && seg[0] === 'shows' && seg.length === 4 && seg[2] === 'film' && seg[3] === 'retry') {
+      if (!authorize(req,res,seg[1],'attendee')) return;
+      if (!rate(req,res,'render',RATE.render,3600e3,seg[1])) return;
       readJsonBody(req, (body) => { try {
         let plan = body ? JSON.parse(body) : {};
         if (!Array.isArray(plan.segments) || !plan.segments.length) plan = loadMeta(seg[1])?.plan ?? {};
@@ -1421,30 +1595,38 @@ export function createFilmServer() {
       return;
     }
     if (req.method === 'GET' && seg[0] === 'jobs' && seg.length === 2) {
+      if (!authorize(req,res,seg[1],'viewer')) return;
       const m = loadMeta(seg[1]); if (!m) return json(res, 404, { stage: 'unknown' });
       return json(res, 200, m.stage === 'ready' ? { ...m, status:'ready', jobHash:m.hash, clipCount:m.clipIds?.length??m.fanAngles, filmUrl: `${base}/films/${safe(seg[1])}/${safe(m.hash)}.mp4` } : m);
     }
     if (req.method === 'GET' && seg[0] === 'films' && (seg.length === 2 || seg.length === 3)) {
+      if (!authorize(req,res,seg[1].replace(/\.mp4$/,''),'viewer')) return;
+      if (!rate(req,res,'download',RATE.download,3600e3,seg[1])) return;
       const showId = seg[1].replace(/\.mp4$/, '');
       const meta = loadMeta(showId);
       const file = seg.length === 3 ? filmPath(showId, seg[2].replace(/\.mp4$/, '')) : filmFileOf(showId, meta);
-      if (!existsSync(file)) { res.writeHead(404).end(); return; }
+      if (!existsSync(file)) { res.writeHead(404,securityHeaders(req)).end(); return; }
       const size = statSync(file).size; const range = req.headers.range;
       if (range) {
-        const [a, b] = range.replace('bytes=', '').split('-');
-        const start = Number(a) || 0; const end = b ? Math.min(Number(b), size - 1) : size - 1;
-        res.writeHead(206, { 'Content-Type': 'video/mp4', 'Content-Range': `bytes ${start}-${end}/${size}`, 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1 });
+        const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+        if (!m || (m[1]==='' && m[2]==='')) { res.writeHead(416,{...securityHeaders(req),'Content-Range':`bytes */${size}`}).end(); return; }
+        const start = m[1]==='' ? Math.max(0,size-Number(m[2])) : Number(m[1]);
+        const end = m[1]==='' ? size-1 : (m[2] ? Math.min(Number(m[2]), size - 1) : size - 1);
+        if (start > end || start >= size) { res.writeHead(416,{...securityHeaders(req),'Content-Range':`bytes */${size}`}).end(); return; }
+        res.writeHead(206, { ...securityHeaders(req), 'Cache-Control':'private, max-age=3600', 'Content-Type': 'video/mp4', 'Content-Range': `bytes ${start}-${end}/${size}`, 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1 });
         createReadStream(file, { start, end }).pipe(res);
       } else {
-        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Content-Length': size });
+        res.writeHead(200, { ...securityHeaders(req), 'Cache-Control':'private, max-age=3600', 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Content-Length': size });
         createReadStream(file).pipe(res);
       }
       return;
     }
-    res.writeHead(404).end();
+    res.writeHead(404,securityHeaders(req)).end();
   });
+  server.requestTimeout = 0; // large clip uploads legitimately take minutes; JSON bodies capped separately server.headersTimeout = 15e3; server.keepAliveTimeout = 5e3;
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  createFilmServer().listen(PORT, () => console.log(`concertit film-pipeline ${PIPELINE_VERSION} on :${PORT}, data ${DATA}, ${FILM_W}x${FILM_H}`));
+  createFilmServer().listen(PORT, () => log('info','listen',{version:PIPELINE_VERSION,port:PORT,width:FILM_W,height:FILM_H,authMode:AUTH_MODE}));
 }

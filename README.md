@@ -89,3 +89,19 @@ the app re-uploads missing clips + re-finalizes once in background.
 Durable object storage (e.g. Cloudflare R2) is the next step and needs
 Diego's itemized yes before any signup/spend. Never store user films in
 the public GitHub repo.
+
+## Phase A security (v3.6.0, local — not deployed)
+- `AUTH_MODE=optional` (default, Mario-safe) | `enforce` (token required except `demo-*`) | `off`.
+  Present-but-invalid tokens always rejected. Roles viewer < attendee < organizer, show-scoped.
+- One-time codes: `POST /v1/admin/code-batches` (Bearer `ADMIN_TOKEN`) returns plaintext once;
+  only HMAC hashes stored. `POST /v1/entitlements/redeem {code,deviceId}` burns the code forever
+  and returns a 256-bit opaque session token (SHA-256 stored). `GET /v1/me`.
+  Admin: `POST /v1/admin/tokens`, `/v1/admin/entitlements/:id/revoke`, `/v1/admin/shows/:id/revoke-all` (epoch bump).
+- Env: `ADMIN_TOKEN`, `CODE_PEPPER`, `CORS_ORIGINS` (comma list; unset = no CORS grant),
+  `MAX_CLIP_BYTES` (default 1 GiB), `RATE_*`, `FFMPEG_TIMEOUT_MS`, `LOG_SALT`.
+- Rate limits/quotas, security headers, structured JSON logs (hashed IPs), 256 KB JSON cap,
+  mp4-family upload check, ffprobe container/codec/stream allowlist, ffmpeg protocol whitelist
+  + timeouts, metadata stripped on final mux. Target Postgres model: `schema.sql`.
+- Tests: `node --test security.test.mjs`.
+- Before pilot deploy: set `AUTH_MODE=enforce`, `ADMIN_TOKEN`, `CODE_PEPPER`, `CORS_ORIGINS`;
+  app must send `Authorization: Bearer <sessionToken>`.
