@@ -46,7 +46,7 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const exec = promisify(execFile);
-export const PIPELINE_VERSION = '3.1.0-multicam-sync'; // global audio sync + audio backbone + cinematic cuts // render once on finalize, tap plays stored film URL
+export const PIPELINE_VERSION = '3.2.0-cinematic-cut'; // musical-event cinematic cutting, home/motif returns, timestamps+audio sync // render once on finalize, tap plays stored film URL
 const PORT = Number(process.env.PORT ?? 8787);
 const DATA = process.env.DATA_DIR ?? join(process.cwd(), 'data');
 const MAX_CLIP_BYTES = 2 * 1024 * 1024 * 1024;
@@ -350,7 +350,6 @@ function correlateOffset(anchor, cand, allowGlobalAudioSync = false) {
   return { deltaMs: Math.round(refined), confidence: round(clamp(best.r, 0, 1)), secondPeak: round(second), overlapSec: round(best.ovSec, 1), confident };
 }
 
-/* ------------------------------------------------- timeline partition */
 function windowScoreAt(cand, sourceSec) {
   if (!cand.windows.length) return cand.clipScore;
   const idx = clamp(Math.floor(sourceSec) - cand.windows[0].sourceStartSec, 0, cand.windows.length - 1);
@@ -359,79 +358,231 @@ function windowScoreAt(cand, sourceSec) {
 const scoreAtMaster = (cand, masterMs) =>
   0.75 * windowScoreAt(cand, cand.startSec + (masterMs - cand.adjStartMs) / 1000) + 0.25 * cand.clipScore;
 
-/** Partition covered master timeline; best covering angle per interval. */
+/* ------------------------------------------------- cinematic editing */
+/** v3.2 (Diego + CG): cuts are motivated, never metronomic.
+ *  - Candidate cuts come from musical events (audio onset/energy peaks and
+ *    phrase drops), coverage boundaries, and quality collapses — not a timer.
+ *  - Angles have roles: a home angle the film returns to, a motif angle for
+ *    musical peaks, detail/energy angles. Reuse is encouraged after an
+ *    absence (decaying reuse penalty + motivated-return bonus), so the same
+ *    angle reappears in later sections instead of round-robin rotation.
+ *  - Shot-length targets are energy-matched with log-normal variation:
+ *    high energy cuts sooner, quiet passages breathe, no two shots forced
+ *    to the same length.
+ *  - Beam-search sequence optimization over (cut point, angle) with quality,
+ *    transition, reuse, role, and musical-cut terms. */
+function hash01(str) { let h = 2166136261; for (const ch of String(str)) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); } return ((h >>> 0) % 10000) / 10000; }
+function audioHopAt(cand, masterMs) {
+  if (!cand.audio?.rms?.length) return -1;
+  const src = cand.startSec + (masterMs - cand.adjStartMs) / 1000;
+  return Math.round((src - (cand.analysisStartSec ?? cand.startSec)) * ENVELOPE_HZ);
+}
+function energyAt(usable, masterMs) {
+  let best = 0;
+  for (const c of usable) {
+    if (masterMs < c.adjStartMs || masterMs >= c.adjEndMs || c.audio?.silent) continue;
+    const h = audioHopAt(c, masterMs);
+    if (h >= 0 && h < c.audio.rms.length) best = Math.max(best, c.audio.rms[h]);
+  }
+  return best; // raw RMS, normalized by caller
+}
+function musicalEvents(usable, minStart, maxEnd) {
+  const ref = [...usable].filter((c) => !c.audio?.silent && c.audio?.onset?.length)
+    .sort((a, b) => (b.adjEndMs - b.adjStartMs) - (a.adjEndMs - a.adjStartMs))[0];
+  const events = new Map(); // masterMs -> strength 0..1
+  if (ref) {
+    const onset = ref.audio.onset, rms = ref.audio.rms;
+    const sorted = [...onset].sort((a, b) => a - b);
+    const p90 = sorted[Math.floor(sorted.length * 0.985)] || sorted[sorted.length-1] || 1;
+    for (let h = 15; h < onset.length - 15; h++) {
+      const masterMs = ref.adjStartMs + ((ref.analysisStartSec ?? ref.startSec) + h / ENVELOPE_HZ - ref.startSec) * 1000;
+      if (masterMs <= minStart || masterMs >= maxEnd) continue;
+      let isPeak = onset[h] > 0.35 * p90;
+      for (let k = -12; k <= 12 && isPeak; k++) if (onset[h + k] > onset[h]) isPeak = false;
+      // Phrase boundary: sustained energy drop/rise over ~0.8 s.
+      const before = mean([...rms.slice(Math.max(0, h - 80), h)]), after = mean([...rms.slice(h, h + 80)]);
+      const phrase = before > 0.01 && Math.abs(Math.log((after + 1e-4) / (before + 1e-4))) > 0.55;
+      if (isPeak || phrase) {
+        const key = Math.round(masterMs / 100) * 100;
+        events.set(key, Math.max(events.get(key) ?? 0, clamp(onset[h] / (p90 || 1), 0.25, 1)));
+      }
+    }
+  }
+  return events;
+}
+function assignRoles(usable) {
+  const ranked = [...usable].sort((a, b) =>
+    (b.clipScore + Math.min(20, (b.adjEndMs - b.adjStartMs) / 30000)) - (a.clipScore + Math.min(20, (a.adjEndMs - a.adjStartMs) / 30000)));
+  usable.forEach((c) => { c.role = 'support'; });
+  if (ranked[0]) ranked[0].role = 'home';
+  // Motif: best remaining angle that looks different (stability/sharpness profile).
+  const motif = ranked.slice(1).sort((a, b) => {
+    const diff = (c) => Math.abs((c.breakdown?.stability ?? 70) - (ranked[0].breakdown?.stability ?? 70))
+      + Math.abs((c.breakdown?.sharpness ?? 70) - (ranked[0].breakdown?.sharpness ?? 70));
+    return (b.clipScore + diff(b) * 0.3) - (a.clipScore + diff(a) * 0.3);
+  })[0];
+  if (motif) motif.role = 'motif';
+  for (const c of usable) if (c.role === 'support') {
+    if ((c.breakdown?.sharpness ?? 0) >= 78) c.role = 'detail';
+    else if ((c.breakdown?.stability ?? 100) < 62) c.role = 'energy';
+  }
+}
+
+/** Partition covered master timeline into a cinematic shot sequence. */
 export function partitionTimeline(cands) {
   const usable = cands.filter((c) => c.usable);
   if (!usable.length) return { shots: [], coveredSec: 0, spanSec: 0, gaps: [] };
+  assignRoles(usable);
   const minStart = Math.min(...usable.map((c) => c.adjStartMs));
   const maxEnd = Math.max(...usable.map((c) => c.adjEndMs));
+  // Covered runs (gaps spliced out, as before).
   const bounds = new Set([minStart, maxEnd]);
   for (const c of usable) { bounds.add(c.adjStartMs); bounds.add(c.adjEndMs); }
-  for (let t = minStart + 1000; t < maxEnd; t += 1000) bounds.add(t); // 1 s score grid
-  const sorted = [...bounds].sort((a, b) => a - b);
-  const intervals = [];
-  const gaps = [];
-  let incumbent = null, incumbentSinceMs = null;
-  for (let i = 0; i < sorted.length - 1; i++) {
-    const t0 = sorted[i], t1 = sorted[i + 1];
-    if (t1 - t0 < 1) continue;
-    const mid = (t0 + t1) / 2;
-    const covering = usable.filter((c) => mid >= c.adjStartMs && mid < c.adjEndMs);
-    if (!covering.length) { gaps.push({ startMs: t0, endMs: t1 }); incumbent = null; incumbentSinceMs = null; continue; }
-    let best = null, bestScore = -Infinity;
-    for (const c of covering) {
-      // Cinematic cadence: hold a good angle ~3-7s, then variety wins.
-      const heldSec = c === incumbent && incumbentSinceMs != null ? (mid - incumbentSinceMs)/1000 : 0;
-      const bonus = c !== incumbent ? 0 : heldSec < 3 ? 8 : heldSec < 7 ? 2 : heldSec < 12 ? -12 : -30;
-      const s = scoreAtMaster(c, mid) + bonus;
-      if (s > bestScore) { bestScore = s; best = c; }
-    }
-    if (best !== incumbent) incumbentSinceMs = t0;
-    incumbent = best;
-    intervals.push({ cand: best, startMs: t0, endMs: t1 });
+  const sortedBounds = [...bounds].sort((a, b) => a - b);
+  const runs = [], gaps = [];
+  for (let i = 0; i < sortedBounds.length - 1; i++) {
+    const t0 = sortedBounds[i], t1 = sortedBounds[i + 1], mid = (t0 + t1) / 2;
+    if (usable.some((c) => mid >= c.adjStartMs && mid < c.adjEndMs)) {
+      const last = runs[runs.length - 1];
+      if (last && last.endMs === t0) last.endMs = t1; else runs.push({ startMs: t0, endMs: t1 });
+    } else if (t1 > t0) gaps.push({ startMs: t0, endMs: t1 });
   }
-  // Merge adjacent same-angle intervals into shots.
-  let shots = [];
-  for (const iv of intervals) {
-    const last = shots[shots.length - 1];
-    if (last && last.cand === iv.cand && last.endMs === iv.startMs) last.endMs = iv.endMs;
-    else shots.push({ ...iv });
-  }
-  // Absorb shots under MIN_SHOT_SEC into a covering neighbour when possible.
-  for (let guard = 0; guard < 200; guard++) {
-    let absorbed = false;
-    for (let idx = 0; idx < shots.length && shots.length > 1; idx++) {
-      const shot = shots[idx];
-      if ((shot.endMs - shot.startMs) / 1000 >= MIN_SHOT_SEC) continue;
-      const mid = (shot.startMs + shot.endMs) / 2;
-      const neighbours = [shots[idx - 1], shots[idx + 1]].filter(Boolean)
-        .filter((nb) => mid >= nb.cand.adjStartMs && mid < nb.cand.adjEndMs
-          && shot.startMs >= nb.cand.adjStartMs && shot.endMs <= nb.cand.adjEndMs);
-      if (!neighbours.length) continue; // only angle covering that moment: keep it
-      neighbours.sort((a, b) => scoreAtMaster(b.cand, mid) - scoreAtMaster(a.cand, mid));
-      shot.cand = neighbours[0].cand;
-      absorbed = true;
-      break;
+  const events = musicalEvents(usable, minStart, maxEnd);
+  // Energy normalization across the timeline.
+  let eMax = 0.001;
+  for (let t = minStart; t < maxEnd; t += 500) eMax = Math.max(eMax, energyAt(usable, t));
+  const energyNorm = (t) => clamp(energyAt(usable, t) / eMax, 0, 1);
+
+  const allShots = [];
+  for (const run of runs) {
+    const runDur = (run.endMs - run.startMs) / 1000;
+    if (runDur < 0.3) continue;
+    // Candidate cut points: musical events + coverage bounds + quality
+    // collapses + irregular fallback points (golden-ratio spacing, only so
+    // a long event-free passage can still cut; they carry a cut penalty).
+    const pts = new Map([[run.startMs, 1], [run.endMs, 1]]);
+    for (const [t, s] of events) if (t > run.startMs && t < run.endMs) pts.set(t, Math.max(pts.get(t) ?? 0, s));
+    for (const b of sortedBounds) if (b > run.startMs && b < run.endMs) pts.set(b, Math.max(pts.get(b) ?? 0, 0.6));
+    for (let t = run.startMs + 1000; t < run.endMs; t += 1000) {
+      const covering = usable.filter((c) => t >= c.adjStartMs && t < c.adjEndMs);
+      if (covering.length && Math.max(...covering.map((c) => scoreAtMaster(c, t))) < 38)
+        pts.set(t, Math.max(pts.get(t) ?? 0, 0.7)); // quality collapse: motivated cut
     }
-    if (!absorbed) break;
-    const merged = [];
-    for (const s of shots) {
-      const last = merged[merged.length - 1];
-      if (last && last.cand === s.cand && last.endMs === s.startMs) last.endMs = s.endMs;
-      else merged.push({ ...s });
+    let ft = run.startMs, fi = 0;
+    while (ft < run.endMs) { ft += (3.1 + ((fi++ * 0.6180339887) % 1) * 5.7) * 1000; if (ft < run.endMs) pts.set(Math.round(ft), Math.max(pts.get(Math.round(ft)) ?? 0, 0.08)); }
+    const points = [...pts.keys()].sort((a, b) => a - b);
+    const strength = (t) => pts.get(t) ?? 0;
+
+    // Beam search over shot sequences.
+    let beam = [{ idx: 0, shots: [], score: 0, last: null, lastUseEnd: new Map(), useSec: new Map() }];
+    let finished = [];
+    for (let step = 0; step < 400 && beam.length; step++) {
+      const next = [];
+      for (const st of beam) {
+        const t0 = points[st.idx];
+        if (t0 >= run.endMs) { finished.push(st); continue; }
+        for (let j = st.idx + 1; j < points.length; j++) {
+          const t1 = points[j], dur = (t1 - t0) / 1000;
+          const isEnd = t1 >= run.endMs;
+          if (dur < 1.6 && !isEnd) continue;
+          if (dur > 12.5 && !isEnd) break;
+          if (dur < 0.3) continue;
+          const mid = (t0 + t1) / 2, energy = energyNorm(mid);
+          for (const cand of usable) {
+            if (cand === st.last) continue; // a hold is one longer shot, not pieces
+            if (t0 < cand.adjStartMs || t1 > cand.adjEndMs) continue;
+            // Quality over the shot (sampled).
+            let q = 0, n = 0;
+            for (let t = t0 + 250; t < t1; t += 500) { q += scoreAtMaster(cand, t); n++; }
+            q = n ? q / n : scoreAtMaster(cand, mid);
+            if (q < 22 && usable.some((c) => c !== cand && t0 >= c.adjStartMs && t1 <= c.adjEndMs)) continue;
+            // Energy-matched log-normal shot-length target with variation.
+            const baseTarget = 6.9 - energy * 3.7; // 3.2s hot .. 6.9s quiet
+            const vary = Math.exp((hash01(`${cand.clipId}:${st.shots.length}:${Math.round(t0 / 1000)}`)-0.5)*0.62);
+            const target = clamp(baseTarget * vary, 1.8, 13);
+            const lengthPenalty = 430 * (Math.log(dur / target) ** 2);
+            let s = q * dur * 0.45 - lengthPenalty;
+            const isCut = st.last && st.last !== cand;
+            if (isCut) {
+              s -= 7; // transition penalty
+              if (st.last.role === cand.role) s -= 4; // similar-angle cut reads as a jump
+              s += strength(t0) * 16; // musical-event cut bonus
+              if (strength(t0) < 0.2) s -= 6; // unmotivated cut
+            }
+            if (cand === st.last) s += 3; // continuity, but length penalty ends the hold
+            // Reuse: penalize quick returns, reward motivated returns.
+            const sinceUse = st.lastUseEnd.has(cand) ? (t0 - st.lastUseEnd.get(cand)) / 1000 : Infinity;
+            if (isCut && sinceUse < 20) s -= 14 * Math.exp(-sinceUse / 7);
+            if (isCut && sinceUse >= 8 && cand.role === 'home') s += 11; // return home
+            if (isCut && sinceUse >= 6 && cand.role === 'motif' && energy > 0.55) s += 9; // motif at a peak
+            if (cand.role === 'home') s += 2.5;
+            if (cand.role === 'motif') s += energy * 5;
+            if (cand.role === 'energy') s += energy * 4 - (1 - energy) * 3;
+            if (cand.role === 'detail') s += (1 - energy) * 3;
+            // Share balance: no angle monopolizes, none is round-robin forced.
+            const share = (st.useSec.get(cand) ?? 0) / Math.max(1, runDur);
+            if (share > 0.42) s -= (share - 0.42) * 60;
+            const lastUseEnd = new Map(st.lastUseEnd); lastUseEnd.set(cand, t1);
+            const useSec = new Map(st.useSec); useSec.set(cand, (useSec.get(cand) ?? 0) + dur);
+            next.push({
+              idx: j, score: st.score + s, last: cand, lastUseEnd, useSec,
+              shots: [...st.shots, { cand, startMs: t0, endMs: t1, role: cand.role,
+                energy: round(energy, 2), targetSec: round(target, 1),
+                cutStrength: round(strength(t0), 2),
+                cutReason: !st.shots.length ? 'opening' : cand === st.last ? 'hold'
+                  : strength(t0) >= 0.5 ? 'musical-event' : sinceUse >= 8 && cand.role === 'home' ? 'return-home'
+                  : sinceUse >= 6 && cand.role === 'motif' ? 'motif-return' : 'best-angle' }],
+            });
+          }
+        }
+      }
+      // Prune: keep best per (position,last angle) plus diversity.
+      // Round-robin by position so long-shot states (higher raw integral)
+      // cannot crowd out shorter-shot sequences still early in the timeline.
+      const byPos = new Map();
+      for (const st of next) { if (!byPos.has(st.idx)) byPos.set(st.idx, []); byPos.get(st.idx).push(st); }
+      for (const list of byPos.values()) list.sort((a, b) => b.score - a.score);
+      const kept = [], perKey = new Map();
+      for (let rank = 0; kept.length < 420; rank++) {
+        let added = false;
+        for (const list of byPos.values()) {
+          const st = list[rank]; if (!st) continue;
+          const key = `${st.idx}:${st.last?.clipId}`;
+          if ((perKey.get(key) ?? 0) >= 8) continue;
+          perKey.set(key, (perKey.get(key) ?? 0) + 1); kept.push(st); added = true;
+          if (kept.length >= 420) break;
+        }
+        if (!added) break;
+      }
+      beam = kept;
+      const done = beam.filter((st) => points[st.idx] >= run.endMs);
+      if (done.length) { finished.push(...done); beam = beam.filter((st) => points[st.idx] < run.endMs); }
     }
-    if (merged.length === shots.length) break;
-    shots = merged;
+    finished.push(...beam.filter((st) => points[st.idx] >= run.endMs));
+    if (!finished.length) { // fallback: best covering angle, whole run
+      const mid = (run.startMs + run.endMs) / 2;
+      const cand = usable.filter((c) => mid >= c.adjStartMs && mid < c.adjEndMs)
+        .sort((a, b) => scoreAtMaster(b, mid) - scoreAtMaster(a, mid))[0];
+      if (cand) allShots.push({ cand, startMs: run.startMs, endMs: run.endMs, role: cand.role, cutReason: 'only-angle' });
+      continue;
+    }
+    finished.sort((a, b) => b.score - a.score);
+    // Merge consecutive same-angle shots (holds chosen in pieces).
+    for (const shot of finished[0].shots) {
+      const last = allShots[allShots.length - 1];
+      if (last && last.cand === shot.cand && last.endMs === shot.startMs) last.endMs = shot.endMs;
+      else allShots.push({ ...shot });
+    }
   }
-  // Merge contiguous gaps for reporting.
   const mergedGaps = [];
   for (const g of gaps) {
     const last = mergedGaps[mergedGaps.length - 1];
     if (last && last.endMs === g.startMs) last.endMs = g.endMs; else mergedGaps.push({ ...g });
   }
-  const coveredSec = shots.reduce((s, x) => s + (x.endMs - x.startMs) / 1000, 0);
-  return { shots, coveredSec: round(coveredSec), spanSec: round((maxEnd - minStart) / 1000), gaps: mergedGaps, minStartMs: minStart, maxEndMs: maxEnd };
+  const coveredSec = allShots.reduce((s, x) => s + (x.endMs - x.startMs) / 1000, 0);
+  return { shots: allShots, coveredSec: round(coveredSec), spanSec: round((maxEnd - minStart) / 1000), gaps: mergedGaps, minStartMs: minStart, maxEndMs: maxEnd };
 }
+
 
 /* ------------------------------------------------------------- render */
 async function renderPartVideo(src, startSec, durSec, out) {
@@ -638,6 +789,7 @@ async function render(showId, plan, base, hash) {
         sourceStartSec: round(sourceStartSec), sourceEndSec: round(sourceEndSec),
         durationSec: round((endMs - startMs) / 1000),
         score: round(scoreAtMaster(cand, mid), 1), syncOffsetMs: cand.syncOffsetMs,
+        role: shot.role ?? cand.role ?? null, cutReason: shot.cutReason ?? null, energy: shot.energy ?? null,
       };
     }).filter((s) => s.durationSec >= 0.1);
     if (!chosen.length) throw new Error('no shots survived trimming');
