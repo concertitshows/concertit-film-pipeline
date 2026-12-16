@@ -80,6 +80,8 @@ mkdirSync(DATA, { recursive: true });
 const pepper = loadPepper(DATA);
 const authStore = new AuthStore(DATA, pepper);
 const showStore = new ShowStore(DATA, pepper);
+if (process.env.SEED_SHOW_JSON) { try { const seed = JSON.parse(process.env.SEED_SHOW_JSON);
+  if (!showStore.showByCode(seed.joinCode)) showStore.createShow(seed); } catch {} }
 const songCatalog = new SongCatalog(DATA);
 const segmentStore = new SegmentStore(DATA);
 const STREAM_WINDOW_MS = clampInt(process.env.STREAM_WINDOW_MS, 300000, 30000, 3600000); // fallback render unit when no setlist yet
