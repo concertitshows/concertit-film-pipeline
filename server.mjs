@@ -42,16 +42,19 @@
  *  re-renders from re-uploaded angles, so nothing is lost permanently.
  */
 import { createServer } from 'node:http';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { AuthStore, RateLimiter, loadPepper, logHash, makeLogger, safeEqual } from './security.mjs';
+import { CONSENT_VERSION, LIMITS, ShowStore, deviceKeyOf, joinPageHtml, normalizeJoinCode, splitPlanBySongs } from './join.mjs';
+import { RECOGNITION_PROVIDERS, SongCatalog, applyRecognition, needsRecognition, normalizeSongs, parentShowId, recognizeSample, recognitionConfigured, songShowId } from './songs.mjs';
+import { SegmentStore, assembleTimeline, normalizeSegment, segmentClipId, segmentsToPlanSegments, songCompleteness } from './segments.mjs';
 import { pathToFileURL } from 'node:url';
 
 const exec = promisify(execFile);
-export const PIPELINE_VERSION = '3.7.0-master-audio-group-pass'; // fast render + all-pairs graph + mel-FFT coarse / GCC-PHAT fine + immutable timeline + span invariant
+export const PIPELINE_VERSION = '4.0.0-spar-streaming'; // fast render + all-pairs graph + mel-FFT coarse / GCC-PHAT fine + immutable timeline + span invariant
 const PORT = Number(process.env.PORT ?? 8787);
 const DATA = process.env.DATA_DIR ?? join(process.cwd(), 'data');
 const MAX_CLIP_BYTES = clampInt(process.env.MAX_CLIP_BYTES, 1024*1024*1024, 1024*1024, 4*1024*1024*1024);
@@ -62,11 +65,11 @@ const FFMPEG_TIMEOUT_MS = clampInt(process.env.FFMPEG_TIMEOUT_MS, 600000, 5000, 
 const RATE = { api: clampInt(process.env.RATE_API_PER_MIN,300,10,100000), upload: clampInt(process.env.RATE_UPLOAD_PER_HOUR,60,1,100000),
   render: clampInt(process.env.RATE_RENDER_PER_HOUR,30,1,100000), redeemFail: clampInt(process.env.RATE_REDEEM_FAIL_15MIN,8,1,100000),
   download: clampInt(process.env.RATE_DOWNLOAD_PER_HOUR,120,1,100000) };
-const FILM_W = clampInt(process.env.FILM_WIDTH, 720, 144, 2160);
-const FILM_H = clampInt(process.env.FILM_HEIGHT, 1280, 144, 3840);
-const FILM_CRF = clampInt(process.env.FILM_CRF, 22, 16, 32);
+const FILM_W = clampInt(process.env.FILM_WIDTH, 1080, 144, 2160); // premium default 1080x1920
+const FILM_H = clampInt(process.env.FILM_HEIGHT, 1920, 144, 3840);
+const FILM_CRF = clampInt(process.env.FILM_CRF, 18, 14, 32); // premium: crf18
 const FILM_PRESET = ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium'].includes(process.env.FILM_PRESET)
-  ? process.env.FILM_PRESET : 'ultrafast';
+  ? process.env.FILM_PRESET : 'medium'; // premium preset; per-song = same settings as full film
 const MIN_SHOT_SEC = 2.5;
 const EDGE_TRIM_SEC = 0.15;
 const XFADE_SEC = 0.08;
@@ -74,7 +77,13 @@ const SYNC_SEARCH_MS = 3000;
 const ENVELOPE_HZ = 100; // 10 ms onset-envelope hop
 
 mkdirSync(DATA, { recursive: true });
-const authStore = new AuthStore(DATA, loadPepper(DATA));
+const pepper = loadPepper(DATA);
+const authStore = new AuthStore(DATA, pepper);
+const showStore = new ShowStore(DATA, pepper);
+const songCatalog = new SongCatalog(DATA);
+const segmentStore = new SegmentStore(DATA);
+const STREAM_WINDOW_MS = clampInt(process.env.STREAM_WINDOW_MS, 300000, 30000, 3600000); // fallback render unit when no setlist yet
+const STREAM_RERENDER_MS = clampInt(process.env.STREAM_RERENDER_MS, 600000, 0, 86400000); // late-angle re-render throttle pre-show-end
 const limiter = new RateLimiter();
 const log = makeLogger(process.env.LOG_SALT ?? 'concertit');
 if (AUTH_MODE !== 'enforce') log('warn','auth_not_enforced',{mode:AUTH_MODE,msg:'set AUTH_MODE=enforce before pilot'});
@@ -979,7 +988,7 @@ async function render(showId, plan, base, hash) {
       const clipScore = round(appScore == null ? info.mediaScore : info.mediaScore * 0.85 + appScore * 0.15, 1);
       const usable = durSec >= 0.3 && !info.meanLumaBlack;
       cands.push({
-        clipId: s.clipId, file: info.file, probe: info.probe, windows: info.windows, audio: info.audio,
+        clipId: s.clipId, role: ['board','anchor','fan'].includes(s.role) ? s.role : 'fan', file: info.file, probe: info.probe, windows: info.windows, audio: info.audio,
         analysisStartSec: info.analysisStartSec, breakdown: info.breakdown,
         startSec: round(startSec), endSec: round(endSec), durSec: round(durSec),
         nominalStartMs: Math.round(nominalStartMs), hasTimestamp: captureMs != null,
@@ -1004,7 +1013,7 @@ async function render(showId, plan, base, hash) {
     const syncWarnings = [];
     const eligible = cands.filter((c) => c.usable && c.hasTimestamp && !c.audio.silent)
       .sort((a, b) => b.mediaScore * Math.sqrt(Math.min(b.durSec, 30)) - a.mediaScore * Math.sqrt(Math.min(a.durSec, 30)));
-    const anchor = eligible[0] ?? null;
+    const anchor = eligible.find((c) => c.role === 'board') ?? eligible.find((c) => c.role === 'anchor') ?? eligible[0] ?? null; // board audio is sync truth (Claude P0)
     if (anchor) {
       // All-pairs edges (capped: arena-scale sets pair against the best
       // angles + timestamp neighbours instead of O(n^2) correlations).
@@ -1186,7 +1195,8 @@ async function render(showId, plan, base, hash) {
     const coverSec = (c) => chosen.reduce((sum, sh) => {
       const a = Math.max(sh.timelineStartMs, c.adjStartMs), b = Math.min(sh.timelineEndMs, c.adjEndMs);
       return sum + Math.max(0, b - a) / 1000; }, 0);
-    const primary = [...audioCands].sort((a,b) =>
+    const boardCand = audioCands.find((c) => c.role === 'board' && coverSec(c) > 0);
+    const primary = boardCand ?? [...audioCands].sort((a,b) =>
       ((b.breakdown?.audio ?? 0) * Math.sqrt(coverSec(b) + 1)) -
       ((a.breakdown?.audio ?? 0) * Math.sqrt(coverSec(a) + 1)))[0] ?? null;
     for (const shot of chosen) {
@@ -1264,7 +1274,7 @@ async function render(showId, plan, base, hash) {
     const gainDb = clamp(-17 - rmsDb, -12, 18); // RMS -17 dBFS ~= -14 LUFS for music
     await ffmpeg(['-y', '-v', 'error', '-i', mixed,
       '-af', `volume=${gainDb.toFixed(2)}dB,alimiter=limit=0.95,aresample=48000`,
-      '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2', finalAudio]);
+      '-c:a', 'aac', '-b:a', '256k', '-ar', '48000', '-ac', '2', finalAudio]);
     const audioProcessing = `gain${gainDb >= 0 ? '+' : ''}${gainDb.toFixed(1)}dB+limiter`;
     await ffmpeg(['-y', '-v', 'error', '-i', videoOnly, '-i', finalAudio,
       '-map', '0:v:0', '-map', '1:a:0', '-map_metadata', '-1', '-map_chapters', '-1', '-t', String(totalDurSec), '-c', 'copy',
@@ -1394,6 +1404,145 @@ function startRender(showId, plan, base, res, { retryOnly = false } = {}) {
     .catch((e) => saveMeta(showId, { stage: 'failed', status: 'failed', showId, hash, jobHash: hash, pipelineVersion: PIPELINE_VERSION, clipCount: clipIds.length, clipIds, plan, error: String(e.message ?? e) }))
     .finally(() => activeRenders.delete(showId));
 }
+
+/* ---- Streaming segments (Diego Dec 16): render while recording ---- */
+const fakeRes = () => ({ headersSent: false, writeHead() { return this; }, end() {} });
+function linkClip(showId, unitShowId, clipId) {
+  const src = clipPath(showId, clipId), dst = clipPath(unitShowId, clipId);
+  mkdirSync(join(DATA, safe(unitShowId)), { recursive: true });
+  if (existsSync(src) && !existsSync(dst)) {
+    try { linkSync(src, dst); } catch { writeFileSync(dst, readFileSync(src)); }
+  }
+}
+/** Render units: catalog songs when a setlist/log exists, else fixed
+ * 5-min windows from the first segment — either way rendering starts
+ * during the show, never waits for stop. */
+function streamUnits(showId, doc) {
+  const songs = songCatalog.load(showId).songs;
+  if (songs.length) return songs.map((song) => ({ kind: 'song', index: song.index,
+    title: song.title, startMs: song.startMs, endMs: song.endMs, unitShowId: songShowId(showId, song.index) }));
+  if (!doc.segments.length) return [];
+  const t0 = Math.min(...doc.segments.map((x) => x.capturedStartMs));
+  const t1 = Math.max(...doc.segments.map((x) => x.capturedStartMs + x.durationSec * 1000));
+  const units = [];
+  for (let start = t0, i = 0; start < t1; start += STREAM_WINDOW_MS, i++)
+    units.push({ kind: 'window', index: i, title: `Window ${i + 1}`, startMs: start,
+      endMs: start + STREAM_WINDOW_MS, unitShowId: `${safe(showId)}--win${i + 1}` });
+  return units;
+}
+function streamStatus(showId, base) {
+  const doc = segmentStore.load(showId);
+  const timeline = assembleTimeline(doc.segments);
+  const showEnded = Boolean(doc.showEndedAt);
+  return { showId, showEnded, showEndedAt: doc.showEndedAt,
+    segmentCount: doc.segments.length,
+    sessions: timeline.sessions.map(({ segments, ...rest }) => rest),
+    conflicts: timeline.conflicts,
+    units: streamUnits(showId, doc).map((u) => {
+      const st = filmStatus(u.unitShowId, base);
+      return { ...u, completeness: songCompleteness(u, doc.segments, { showEnded }),
+        render: doc.songRenders[`${u.kind}:${u.index}`] ?? null,
+        status: st.status, filmUrl: st.status === 'ready' ? st.filmUrl : null,
+        durationSec: st.durationSec ?? null };
+    }),
+    fullFilm: filmStatus(showId, base) };
+}
+/** Final stitch = assembly of pre-rendered units (stream-copy concat,
+ * same encode params), not a fresh full-show render. Falls back to a
+ * normal full render only if some unit never rendered. */
+async function stitchStreamFilm(showId, base) {
+  const doc = segmentStore.load(showId);
+  if (!doc.showEndedAt || !doc.segments.length) return false;
+  const units = streamUnits(showId, doc);
+  const ready = units.map((u) => ({ u, meta: loadMeta(u.unitShowId) }))
+    .filter(({ u, meta }) => meta?.stage === 'ready' && existsSync(filmFileOf(u.unitShowId, meta)));
+  if (!units.length || ready.length < units.length) return false;
+  const fullPlan = { showId, segments: segmentsToPlanSegments(doc.segments) };
+  for (const u of units) { // stale partial unit render must re-render with full angle set first
+    const split = splitPlanBySongs(fullPlan, [u])[0];
+    const want = [...new Set((split?.plan.segments ?? []).map((x) => x.clipId))].sort();
+    const have = doc.songRenders[`${u.kind}:${u.index}`]?.segmentIds ?? [];
+    if (JSON.stringify(want) !== JSON.stringify(have)) { triggerStreamRenders(showId, base); return false; }
+  }
+  const plan = { showId, artist: null, cut: 'directors', segments: segmentsToPlanSegments(doc.segments) };
+  const hash = createHash('sha256').update(JSON.stringify(
+    ready.map(({ meta }) => meta.hash))).digest('hex').slice(0, 24);
+  const existing = loadMeta(showId);
+  if (existing?.stage === 'ready' && existing.hash === hash && existsSync(filmFileOf(showId, existing))) return true;
+  const dir = join(DATA, safe(showId)); mkdirSync(dir, { recursive: true });
+  const list = join(dir, 'stitch-list.txt');
+  writeFileSync(list, ready.map(({ u, meta }) => `file '${filmFileOf(u.unitShowId, meta)}'`).join('\n'));
+  await ffmpeg(['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', list,
+    '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy', '-movflags', '+faststart', filmPath(showId, hash)]);
+  rmSync(list, { force: true });
+  const fmt = JSON.parse((await exec('ffprobe', ['-v','error','-protocol_whitelist','file,pipe',
+    '-show_entries','format=duration,size','-of','json', filmPath(showId, hash)],
+    { timeout: 60000, killSignal: 'SIGKILL' })).stdout).format;
+  saveMeta(showId, { stage: 'ready', status: 'ready', showId, hash, jobHash: hash,
+    filmFile: `directors-cut-${hash}`, pipelineVersion: PIPELINE_VERSION, plan,
+    clipIds: [...new Set(plan.segments.map((x) => x.clipId))],
+    clipCount: new Set(plan.segments.map((x) => x.clipId)).size,
+    durationSec: round(Number(fmt.duration)), sizeBytes: Number(fmt.size),
+    stitchedFromUnits: ready.map(({ u }) => u.unitShowId), renderedAt: new Date().toISOString() });
+  log('info','stream_stitched',{showId,units:ready.length,durationSec:round(Number(fmt.duration))});
+  return true;
+}
+const stitchWatchers = new Set();
+function watchStitch(showId, base) {
+  if (stitchWatchers.has(showId)) return;
+  stitchWatchers.add(showId);
+  let tries = 0;
+  const timer = setInterval(async () => {
+    tries++;
+    try { if (await stitchStreamFilm(showId, base)) { clearInterval(timer); stitchWatchers.delete(showId); return; } }
+    catch (e) { log('warn','stitch_failed',{showId,error:String(e.message??e)}); }
+    if (tries > 360) { clearInterval(timer); stitchWatchers.delete(showId); } // ~30 min
+  }, 5000);
+  timer.unref?.();
+}
+/** Incremental trigger on every segment arrival: render each unit whose
+ * range just became complete; throttle late-angle re-renders until
+ * show end (final stitch then uses the complete angle set). */
+function triggerStreamRenders(showId, base) {
+  try {
+    const doc = segmentStore.load(showId);
+    if (!doc.segments.length) return;
+    const showEnded = Boolean(doc.showEndedAt);
+    const plan = { showId, artist: null, cut: 'directors', segments: segmentsToPlanSegments(doc.segments) };
+    for (const unit of streamUnits(showId, doc)) {
+      const comp = songCompleteness(unit, doc.segments, { showEnded });
+      if (!comp.complete) continue;
+      const split = splitPlanBySongs(plan, [unit])[0];
+      if (!split?.plan.segments.length) continue;
+      const unitPlan = { ...split.plan, showId: unit.unitShowId };
+      const segIds = [...new Set(unitPlan.segments.map((x) => x.clipId))].sort();
+      const key = `${unit.kind}:${unit.index}`;
+      const prev = doc.songRenders[key];
+      if (prev && JSON.stringify(prev.segmentIds) === JSON.stringify(segIds)) continue;
+      if (prev && !showEnded && Date.now() - Date.parse(prev.startedAt ?? 0) < STREAM_RERENDER_MS) continue;
+      if (activeRenders.has(unit.unitShowId)) { // newer angle set arrived mid-render: re-trigger after, never swallow
+        const t = setTimeout(() => triggerStreamRenders(showId, base), 3000); t.unref?.(); continue; }
+      for (const segm of unitPlan.segments) linkClip(showId, unit.unitShowId, segm.clipId);
+      segmentStore.markSongRender(showId, key, { segmentIds: segIds, startedAt: new Date().toISOString(),
+        completeness: comp, unitShowId: unit.unitShowId });
+      startRender(unit.unitShowId, unitPlan, base, fakeRes());
+      log('info','stream_unit_render',{showId,unit:unit.unitShowId,segments:segIds.length,showEnded});
+    }
+    if (showEnded) watchStitch(showId, base);
+  } catch (e) { log('warn','stream_trigger_failed',{showId,error:String(e.message??e)}); }
+}
+async function registerStreamSegment(showId, input, { deviceKey = null, bytes = null, base }) {
+  const seg = normalizeSegment(input);
+  const file = clipPath(showId, seg.clipId);
+  if (!existsSync(file)) throw Object.assign(new Error('segment clip not uploaded'), { code: 409 });
+  // Probe is truth for duration (client clock/estimate can drift).
+  const probed = await probe(file).catch(() => null);
+  if (probed?.durationSec > 0) seg.durationSec = probed.durationSec;
+  const out = segmentStore.register(showId, seg, { deviceKey, bytes: bytes ?? statSync(file).size });
+  if (!out.duplicate) triggerStreamRenders(showId, base);
+  return out;
+}
+
 const MAX_JSON_BYTES = 256 * 1024;
 const readJsonBody = (req, cb) => { let body='', over=false;
   req.on('data',(c)=>{ body+=c; if(body.length>MAX_JSON_BYTES && !over){ over=true; cb(null, new Error('body too large')); req.destroy(); }});
@@ -1413,7 +1562,7 @@ function authorize(req, res, showId, minRole='viewer') {
     return true;
   }
   const auth = authStore.authenticate(token);
-  if (!auth || auth.showId !== showId || (ROLES[auth.role]??0) < (ROLES[minRole]??1)) { json(res,401,{error:'unauthorized'},req); return false; }
+  if (!auth || (auth.showId !== showId && auth.showId !== parentShowId(showId)) || (ROLES[auth.role]??0) < (ROLES[minRole]??1)) { json(res,401,{error:'unauthorized'},req); return false; }
   req.auth = auth; return true;
 }
 function rate(req, res, kind, limit, windowMs, extra='') {
@@ -1503,6 +1652,264 @@ export function createFilmServer() {
       const out=authStore.releaseGroupSeat(seg[2], seg[4], auth.entitlementId);
       return out ? json(res,200,out,req) : json(res,404,{error:'not_found'},req);
     }
+    /* ---- Join spine (Claude P0 Dec 16): QR code -> consent -> token -> resumable upload ---- */
+    if (req.method === 'POST' && url.pathname === '/v1/admin/shows') {
+      if (!isAdmin(req)) return json(res,401,{error:'unauthorized'},req);
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        try { const b=JSON.parse(body||'{}'); const show=showStore.createShow(b);
+          log('info','show_created',{showId:show.showId});
+          return json(res,201,{show:showStore.publicShow(show),joinCode:show.joinCode,joinPath:show.joinPath},req);
+        } catch(e) { return json(res,422,{error:String(e.message??e)},req); } });
+    }
+    if (req.method === 'GET' && seg[0] === 'j' && seg.length === 2) {
+      const show = showStore.showByCode(seg[1]);
+      if (!show) return json(res,404,{error:'show_not_found'},req);
+      const html = joinPageHtml(showStore.publicShow(show), seg[1]);
+      res.writeHead(200,{...securityHeaders(req),'Content-Type':'text/html; charset=utf-8',
+        'Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"}).end(html);
+      return;
+    }
+    if (req.method === 'GET' && seg[0] === 'v1' && seg[1] === 'join' && seg.length === 3) {
+      const show = showStore.showByCode(seg[2]);
+      return show ? json(res,200,{show:showStore.publicShow(show)},req) : json(res,404,{error:'show_not_found'},req);
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/join') {
+      if (!rate(req,res,'join',RATE.redeemFail*4,15*60e3)) return;
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        let b; try { b=JSON.parse(body||'{}'); } catch { return json(res,422,{error:'invalid'},req); }
+        const show = showStore.showByCode(b.code);
+        if (!show) return json(res,404,{error:'show_not_found'},req);
+        if (b.consent !== true || b.age18 !== true || b.consentVersion !== CONSENT_VERSION)
+          return json(res,422,{error:'consent_required',consentVersion:CONSENT_VERSION},req);
+        const out = authStore.issueDirectToken({showId:show.showId,role:'attendee',
+          deviceId:b.deviceId??null,ttlMs:showStore.tokenTtlMs(show)});
+        log('info','join_ok',{showId:show.showId});
+        return json(res,201,{sessionToken:out.sessionToken,expiresAt:out.expiresAt,
+          show:showStore.publicShow(show),role:'attendee',contributorFilmFree:true},req); });
+    }
+    if (req.method === 'POST' && seg[0]==='v1' && seg[1]==='shows' && seg[3]==='uploads' && seg.length===4) {
+      if (!authorize(req,res,seg[2],'attendee')) return;
+      if (!rate(req,res,'upload-init',RATE.upload,3600e3,seg[2])) return;
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        try { const b=JSON.parse(body||'{}');
+          if (Number(b.totalBytes) > MAX_CLIP_BYTES) return json(res,413,{error:'clip too large'},req);
+          const deviceKey = deviceKeyOf(b.deviceId, req.auth?.entitlementId);
+          // Resume: same clip already complete or partially uploaded returns existing state.
+          const existing = Object.values(showStore.db.uploads).find((u)=>u.showId===seg[2]&&u.clipId===safe(b.clipId)&&u.deviceKey===deviceKey&&u.status!=='failed');
+          if (existing) return json(res,200,{uploadId:existing.uploadId,received:existing.received,totalBytes:existing.totalBytes,status:existing.status},req);
+          const segment = b.segment ? normalizeSegment({ ...b.segment, clipId: b.clipId,
+            capturedStartMs: b.segment.capturedStartMs ?? b.capturedAtMs, role: b.segment.role ?? b.role }) : null;
+          const u = showStore.createUpload({showId:seg[2],clipId:b.clipId,totalBytes:b.totalBytes,
+            capturedAtMs:b.capturedAtMs,role:b.role,deviceKey,entitlementId:req.auth?.entitlementId??null,segment});
+          return json(res,201,{uploadId:u.uploadId,received:0,totalBytes:u.totalBytes,chunkBytes:4*1024*1024},req);
+        } catch(e) { return json(res,e.code??422,{error:String(e.message??e)},req); } });
+    }
+    if (seg[0]==='v1' && seg[1]==='uploads' && seg.length>=3) {
+      const u = showStore.upload(seg[2]);
+      if (!u) return json(res,404,{error:'upload_not_found'},req);
+      if (!authorize(req,res,u.showId,'attendee')) return;
+      const partPath = join(DATA, safe(u.showId), `${safe(u.clipId)}.upload.part`);
+      if (req.method === 'GET' && seg.length === 3)
+        return json(res,200,{uploadId:u.uploadId,received:u.received,totalBytes:u.totalBytes,status:u.status},req);
+      if (req.method === 'PUT' && seg[3] === 'chunks' && seg.length === 5) {
+        if (u.status === 'complete') return json(res,200,{received:u.received,status:'complete'},req);
+        const offset = Number(seg[4]);
+        if (!Number.isInteger(offset) || offset !== u.received)
+          return json(res,409,{error:'offset_mismatch',received:u.received},req);
+        if (Number(req.headers['content-length']) > LIMITS.maxChunkBytes) return json(res,413,{error:'chunk too large'},req);
+        mkdirSync(join(DATA, safe(u.showId)), { recursive: true });
+        let bytes = 0, settled = false;
+        const out = createWriteStream(partPath, { flags: offset === 0 ? 'w' : 'a' });
+        const fail = (code,error) => { if (settled) return; settled = true;
+          try { out.destroy(); } catch {}
+          if (!res.destroyed && !res.writableEnded) json(res,code,{error,received:u.received},req); };
+        req.on('data',(c)=>{ bytes += c.length;
+          if (bytes > LIMITS.maxChunkBytes || offset + bytes > u.totalBytes) { fail(413,'chunk exceeds total'); req.destroy(); } });
+        req.on('aborted',()=>fail(499,'aborted')); req.on('error',(e)=>fail(500,String(e)));
+        out.on('error',(e)=>fail(500,String(e)));
+        out.on('finish',()=>{ if (settled) return; settled = true;
+          showStore.setReceived(u.uploadId, offset + bytes);
+          json(res,200,{uploadId:u.uploadId,received:offset+bytes,totalBytes:u.totalBytes},req); });
+        req.pipe(out); return;
+      }
+      if (req.method === 'POST' && seg[3] === 'complete' && seg.length === 4) {
+        if (u.status === 'complete') return json(res,200,{ok:true,clipId:u.clipId,bytes:u.received},req);
+        if (u.received !== u.totalBytes || !existsSync(partPath) || statSync(partPath).size !== u.totalBytes)
+          return json(res,409,{error:'incomplete',received:u.received,totalBytes:u.totalBytes},req);
+        if (!isMp4Family(partPath)) { showStore.setReceived(u.uploadId,u.received,'failed');
+          return json(res,415,{error:'unsupported media container'},req); }
+        renameSync(partPath, clipPath(u.showId,u.clipId));
+        showStore.completeUpload(u.uploadId, u.totalBytes);
+        // Streaming segment: register + render completed song ranges NOW,
+        // while the show is still recording (Diego Dec 16).
+        if (u.segment) { // await: segment must be visible when client sees complete
+          registerStreamSegment(u.showId, u.segment, { deviceKey: u.deviceKey, bytes: u.totalBytes, base })
+            .catch((e) => log('warn','segment_register_failed',{showId:u.showId,error:String(e.message??e)}))
+            .finally(() => { log('info','chunk_upload_complete',{showId:u.showId,clipId:u.clipId,bytes:u.totalBytes,role:u.role});
+              json(res,200,{ok:true,clipId:u.clipId,bytes:u.totalBytes,segment:true},req); });
+          return;
+        }
+        // Sync-on-arrival: backend renders per-song as clips land, so
+        // rendering proceeds even if the phone later dies/locks.
+        try { const cat=songCatalog.load(u.showId); const plan=loadMeta(u.showId)?.plan;
+          if (cat.songs.length && plan?.segments?.length) {
+            for (const song of splitPlanBySongs(plan, cat.songs)) {
+              mkdirSync(join(DATA,safe(song.showId)),{recursive:true});
+              for (const segm of song.plan.segments) { const src=clipPath(u.showId,segm.clipId), dst=clipPath(song.showId,segm.clipId);
+                if (existsSync(src) && !existsSync(dst)) writeFileSync(dst, readFileSync(src)); }
+              const fakeRes={headersSent:false,writeHead(){return this},end(){}};
+              startRender(song.showId, song.plan, base, fakeRes); } }
+        } catch (e) { log('warn','sync_on_arrival_failed',{showId:u.showId,error:String(e.message??e)}); }
+        log('info','chunk_upload_complete',{showId:u.showId,clipId:u.clipId,bytes:u.totalBytes,role:u.role});
+        return json(res,200,{ok:true,clipId:u.clipId,bytes:u.totalBytes},req);
+      }
+    }
+    if (req.method === 'GET' && seg[0]==='v1' && seg[1]==='shows' && seg[3]==='clips' && seg.length===4) {
+      if (!authorize(req,res,seg[2],'organizer')) return;
+      return json(res,200,{showId:seg[2],clips:showStore.clipsForShow(seg[2])},req);
+    }
+    if (req.method === 'POST' && seg[0]==='v1' && seg[1]==='shows' && seg[3]==='songs' && seg.length===4) {
+      if (!authorize(req,res,seg[2],'organizer')) return;
+      if (!rate(req,res,'render',RATE.render,3600e3,seg[2])) return;
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        try { const b=JSON.parse(body||'{}');
+          const plan = Array.isArray(b.segments) && b.segments.length ? {...b,showId:seg[2]} : loadMeta(seg[2])?.plan;
+          if (!plan?.segments?.length) return json(res,422,{error:'segments required (or finalize first)'},req);
+          const catalogSongs = normalizeSongs(b.songs, { source: b.source ?? 'setlist' });
+          if (catalogSongs.length) songCatalog.save(seg[2], catalogSongs);
+          const songs = splitPlanBySongs(plan, catalogSongs.length ? catalogSongs : b.songs);
+          if (!songs.length) return json(res,422,{error:'no song windows with coverage'},req);
+          // Copy clip files into each song sub-show so render isolation holds.
+          for (const s of songs) { mkdirSync(join(DATA,safe(s.showId)),{recursive:true});
+            for (const segm of s.plan.segments) { const src=clipPath(seg[2],segm.clipId), dst=clipPath(s.showId,segm.clipId);
+              if (existsSync(src) && !existsSync(dst)) writeFileSync(dst, readFileSync(src)); } }
+          const started = songs.map((s)=>{ let code=202;
+            const fakeRes={headersSent:false,writeHead(c){code=c;return this},end(){}};
+            startRender(s.showId, s.plan, base, fakeRes);
+            return {title:s.title,showId:s.showId,segments:s.plan.segments.length,status:code}; });
+          return json(res,202,{songs:started},req);
+        } catch(e) { return json(res,422,{error:String(e.message??e)},req); } });
+    }
+
+    /* ---- Streaming segments (Diego Dec 16): render while recording ---- */
+    if (req.method === 'POST' && seg[0]==='v1' && seg[1]==='shows' && seg[3]==='segments' && seg.length===4) {
+      if (!authorize(req,res,seg[2],'attendee')) return;
+      if (!rate(req,res,'segment',RATE.upload*20,3600e3,seg[2])) return;
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        (async () => { try { const b=JSON.parse(body||'{}');
+          const segIn = normalizeSegment(b);
+          if (!b.clipId) segIn.clipId = segmentClipId(segIn.sessionId, segIn.seq);
+          const out = await registerStreamSegment(seg[2], segIn,
+            { deviceKey: deviceKeyOf(b.deviceId, req.auth?.entitlementId), base });
+          return json(res, out.duplicate ? 200 : 201,
+            { ok: true, duplicate: out.duplicate, conflict: out.conflict, segment: out.segment,
+              stream: streamStatus(seg[2], base) }, req);
+        } catch(e) { return json(res,e.code??422,{error:String(e.message??e)},req); } })(); });
+    }
+    if (req.method === 'GET' && seg[0]==='v1' && seg[1]==='shows' && seg[3]==='stream' && seg.length===4) {
+      if (!authorize(req,res,seg[2],'viewer')) return;
+      stitchStreamFilm(seg[2], base).catch(() => {}); // opportunistic final stitch
+      return json(res,200,streamStatus(seg[2], base),req);
+    }
+    if (req.method === 'POST' && seg[0]==='v1' && seg[1]==='shows' && seg[3]==='stream' && seg[4]==='session-end' && seg.length===5) {
+      if (!authorize(req,res,seg[2],'attendee')) return;
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        try { const b=JSON.parse(body||'{}');
+          if (!b.sessionId) return json(res,422,{error:'sessionId required'},req);
+          segmentStore.endSession(seg[2], b.sessionId);
+          triggerStreamRenders(seg[2], base);
+          return json(res,200,{ok:true,stream:streamStatus(seg[2], base)},req);
+        } catch(e) { return json(res,422,{error:String(e.message??e)},req); } });
+    }
+    if (req.method === 'POST' && seg[0]==='v1' && seg[1]==='shows' && seg[3]==='stream' && seg[4]==='end' && seg.length===5) {
+      if (!authorize(req,res,seg[2],'organizer')) return;
+      segmentStore.endShow(seg[2]);
+      triggerStreamRenders(seg[2], base); // render remaining units + watch stitch
+      log('info','stream_show_ended',{showId:seg[2]});
+      return json(res,202,{ok:true,stream:streamStatus(seg[2], base)},req);
+    }
+
+    /* ---- Per-song catalog (Diego Dec 16): show organized by song ---- */
+    const catalogPayload = (showId) => {
+      const doc = songCatalog.load(showId);
+      return { showId, fullFilm: filmStatus(showId, base),
+        recognition: { configured: !!recognitionConfigured(), provider: recognitionConfigured() },
+        songs: doc.songs.map((song) => { const sid = songShowId(showId, song.index);
+          const st = filmStatus(sid, base);
+          return { ...song, songShowId: sid, status: st.status,
+            filmUrl: st.status === 'ready' ? st.filmUrl : null,
+            durationSec: st.durationSec ?? song.durationSec,
+            posterUrl: st.status === 'ready' ? `${base}/v1/shows/${safe(showId)}/songs/${song.index}/poster.jpg` : null }; }) };
+    };
+    if (req.method === 'GET' && seg[0]==='v1' && seg[1]==='shows' && seg[3]==='catalog' && seg.length===4) {
+      if (!authorize(req,res,seg[2],'viewer')) return; // same entitlement as full film
+      return json(res,200,catalogPayload(seg[2]),req);
+    }
+    if (req.method === 'POST' && seg[0]==='v1' && seg[1]==='shows' && seg[3]==='setlist' && seg.length===4) {
+      if (!authorize(req,res,seg[2],'organizer')) return;
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        try { const b=JSON.parse(body||'{}');
+          const songs = normalizeSongs(b.songs, { showEndMs: b.showEndMs ?? null,
+            source: ['setlist','log','manual'].includes(b.source) ? b.source : 'setlist' });
+          if (!songs.length) return json(res,422,{error:'songs required with startMs/startSec/atMs'},req);
+          songCatalog.save(seg[2], songs);
+          triggerStreamRenders(seg[2], base);
+          log('info','setlist_saved',{showId:seg[2],songs:songs.length});
+          return json(res,200,catalogPayload(seg[2]),req);
+        } catch(e) { return json(res,422,{error:String(e.message??e)},req); } });
+    }
+    if (req.method === 'POST' && seg[0]==='v1' && seg[1]==='shows' && seg[3]==='songs' && seg[5]==='title' && seg.length===6) {
+      if (!authorize(req,res,seg[2],'organizer')) return; // manual naming (admin)
+      return readJsonBody(req,(body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        try { const b=JSON.parse(body||'{}'); const doc=songCatalog.load(seg[2]);
+          const song=doc.songs[Number(seg[4])];
+          if (!song || !String(b.title??'').trim()) return json(res,422,{error:'song index + title required'},req);
+          song.title=String(b.title).trim(); if (b.artist) song.artist=String(b.artist).trim();
+          song.source='manual'; songCatalog.save(seg[2],doc.songs);
+          return json(res,200,catalogPayload(seg[2]),req);
+        } catch(e) { return json(res,422,{error:String(e.message??e)},req); } });
+    }
+    if (req.method === 'POST' && seg[0]==='v1' && seg[1]==='shows' && seg[3]==='songs' && seg[4]==='recognize' && seg.length===5) {
+      if (!authorize(req,res,seg[2],'organizer')) return;
+      if (!recognitionConfigured()) return json(res,501,{error:'recognition_not_configured',
+        providers:RECOGNITION_PROVIDERS,
+        note:'Set AUDD_API_TOKEN (recommended) or ACRCloud env vars. Setlist/manual naming works without it.'},req);
+      (async () => { try {
+        const doc=songCatalog.load(seg[2]); const results=[];
+        // Sample source: board clip (cleanest) else full film.
+        const board = showStore.clipsForShow(seg[2]).find((c)=>c.role==='board');
+        const srcFile = board ? clipPath(seg[2],board.clipId) : filmFileOf(seg[2],loadMeta(seg[2]));
+        const meta = loadMeta(seg[2]); const originMs = meta?.analysis?.masterTimelineStartMs ?? null;
+        for (const song of doc.songs) {
+          if (!needsRecognition(song)) { results.push({index:song.index,skipped:'setlist/manual title is truth'}); continue; }
+          const offsetSec = board && board.capturedAtMs ? Math.max(0,(song.startMs-board.capturedAtMs)/1000)+20
+            : originMs ? Math.max(0,(song.startMs-originMs)/1000)+20 : 20;
+          const sample = join(DATA,safe(seg[2]),`recognize-${song.index}.wav`);
+          await ffmpeg(['-y','-v','error','-ss',String(offsetSec),'-i',srcFile,'-t','12',
+            '-vn','-ac','1','-ar','44100',sample]);
+          const { result } = await recognizeSample(sample);
+          rmSync(sample,{force:true});
+          const updated = applyRecognition(song,result);
+          doc.songs[song.index]=updated;
+          results.push({index:song.index,matched:!!result,title:updated.title,artist:updated.artist});
+        }
+        songCatalog.save(seg[2],doc.songs);
+        return json(res,200,{results,catalog:catalogPayload(seg[2])},req);
+      } catch(e) { return json(res,502,{error:String(e.message??e)},req); } })();
+      return;
+    }
+    if (req.method === 'GET' && seg[0]==='v1' && seg[1]==='shows' && seg[3]==='songs' && seg[5]==='poster.jpg' && seg.length===6) {
+      if (!authorize(req,res,seg[2],'viewer')) return;
+      const sid=songShowId(seg[2],Number(seg[4])); const meta=loadMeta(sid);
+      const file=filmFileOf(sid,meta); if (!existsSync(file)) { res.writeHead(404,securityHeaders(req)).end(); return; }
+      const poster=join(DATA,safe(sid),'poster.jpg');
+      const serve=()=>{ const b=readFileSync(poster);
+        res.writeHead(200,{...securityHeaders(req),'Content-Type':'image/jpeg','Cache-Control':'private, max-age=86400','Content-Length':b.length}).end(b); };
+      if (existsSync(poster)) return serve();
+      ffmpeg(['-y','-v','error','-ss','2','-i',file,'-frames:v','1','-vf','scale=540:-2','-q:v','3',poster])
+        .then(serve).catch(()=>{ if(!res.headersSent) res.writeHead(500,securityHeaders(req)).end(); });
+      return;
+    }
     if (req.method === 'GET' && url.pathname === '/health')
       return json(res, 200, { ok: true, service: 'concertit-film-pipeline', pipelineVersion: PIPELINE_VERSION, width: FILM_W, height: FILM_H, authMode: AUTH_MODE }, req);
     if (req.method === 'GET' && seg[0] === 'jobs' && seg[2] === 'clips' && seg.length === 4) {
@@ -1562,7 +1969,7 @@ export function createFilmServer() {
       return json(res, 200, filmStatus(seg[1], base)); // tap-to-play: read only, never renders
     }
     if (req.method === 'POST' && seg[0] === 'shows' && seg.length === 3 && seg[2] === 'finalize') {
-      if (!authorize(req,res,seg[1],'attendee')) return;
+      if (!authorize(req,res,seg[1],'organizer')) return; // admin/organizer renders only
       if (!rate(req,res,'render',RATE.render,3600e3,seg[1])) return;
       readJsonBody(req, (body) => { try {
         const plan = JSON.parse(body || '{}'); if(!body && body!=='' ) return json(res,413,{error:'body too large'},req); plan.showId = seg[1];
@@ -1573,7 +1980,7 @@ export function createFilmServer() {
       return;
     }
     if (req.method === 'POST' && seg[0] === 'shows' && seg.length === 4 && seg[2] === 'film' && seg[3] === 'retry') {
-      if (!authorize(req,res,seg[1],'attendee')) return;
+      if (!authorize(req,res,seg[1],'organizer')) return;
       if (!rate(req,res,'render',RATE.render,3600e3,seg[1])) return;
       readJsonBody(req, (body) => { try {
         let plan = body ? JSON.parse(body) : {};
@@ -1585,9 +1992,10 @@ export function createFilmServer() {
       } catch (e) { json(res, 422, { error: String(e.message ?? e) }); } });
       return;
     }
-    if (req.method === 'POST' && url.pathname === '/render') { // legacy alias = finalize
+    if (req.method === 'POST' && url.pathname === '/render') { // legacy alias = finalize (auth enforced, Claude P0)
       readJsonBody(req, (body) => { try {
         const plan = JSON.parse(body);
+        if (!authorize(req,res,plan.showId,'organizer')) return;
         if (!safe(plan.showId) || !Array.isArray(plan.segments) || !plan.segments.length)
           return json(res, 422, { error: 'showId + segments required' });
         startRender(plan.showId, plan, base, res);

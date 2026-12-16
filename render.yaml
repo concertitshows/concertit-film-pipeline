@@ -4,13 +4,39 @@ services:
   - type: web
     name: concertit-film-pipeline
     runtime: docker
-    plan: free
+    plan: standard
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     envVars:
       - key: DATA_DIR
-        value: /app/data
+        value: /data
       - key: FILM_WIDTH
-        value: '720'
+        value: '1080'
       - key: FILM_HEIGHT
-        value: '1280'
+        value: '1920'
+      # Dec 19 trial (Claude P0): set these in Render dashboard before the
+      # show. AUTH_MODE=enforce requires ADMIN_TOKEN + CODE_PEPPER, or
+      # join/upload tokens will not survive redeploys / admin is disabled.
+      - key: AUTH_MODE
+        value: enforce
+      - key: CORS_ORIGINS
+        value: https://concertitshows.com
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: CODE_PEPPER
+        sync: false
+      # Premium render (Diego Dec 16): 1080x1920 crf18 medium, 256k audio.
+      - key: FILM_CRF
+        value: '18'
+      - key: FILM_PRESET
+        value: medium
+      # Streaming segments (Dec 16): render while recording. Window =
+      # fallback render unit when no setlist; re-render throttle for
+      # late angles before show end (final stitch always full set).
+      - key: STREAM_WINDOW_MS
+        value: '300000'
+      - key: STREAM_RERENDER_MS
+        value: '600000'
+      # Song recognition (optional, needs Diego yes): AudD Indie $5/mo.
+      - key: AUDD_API_TOKEN
+        sync: false
