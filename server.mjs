@@ -116,7 +116,14 @@ const securityHeaders = (req) => {
     'Cross-Origin-Resource-Policy':'same-site', 'Cache-Control':'no-store',
     'Strict-Transport-Security':'max-age=31536000; includeSubDomains',
     'Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'" };
-  if (origin && (CORS_ORIGINS.includes('*') || CORS_ORIGINS.includes(origin))) h['Access-Control-Allow-Origin'] = CORS_ORIGINS.includes('*') ? '*' : origin;
+    // The public site's waitlist form posts cross-origin to /v1/waitlist;
+    // allow its origins there even when CORS_ORIGINS (app origins) is unset,
+    // otherwise browsers block the fetch and signups silently fall back.
+    const waitlistSite = ['https://concertitshows.com', 'https://www.concertitshows.com'];
+    const isWaitlist = (() => { try { return new URL(req?.url ?? '', 'http://x').pathname === '/v1/waitlist'; } catch { return false; } })();
+    if (origin && (CORS_ORIGINS.includes('*') || CORS_ORIGINS.includes(origin) || (isWaitlist && waitlistSite.includes(origin))))
+      h['Access-Control-Allow-Origin'] = CORS_ORIGINS.includes('*') && !isWaitlist ? '*' : origin;
+    if (isWaitlist) h['Vary'] = 'Origin';
   return h;
 };
 const json = (res, code, obj, req) => { if(!res.headersSent) res.writeHead(code, { 'Content-Type': 'application/json', ...securityHeaders(req ?? res.req) }).end(JSON.stringify(obj)); };
