@@ -24,11 +24,12 @@ export function normalizeSignup(b = {}) {
 }
 
 export function welcomeEmail(s) {
-  const first = s.name ? s.name.split(' ')[0] : '';
+  // Never reflect user-supplied text into a DKIM-signed email: an attacker
+  // could otherwise use the form to send arbitrary text from our domain.
   if (s.kind === 'artist') {
     return {
       subject: "You're in — ConcertIt artist early access",
-      text: `Hi${first ? ' ' + first : ''},
+      text: `Hi there,
 
 You're in. Thanks for requesting ConcertIt artist early access.
 
@@ -46,13 +47,13 @@ concertitshows.com`,
   }
   return {
     subject: "You're in — welcome to ConcertIt",
-    text: `Hi${first ? ' ' + first : ''},
+    text: `Hi there,
 
 You're in — welcome to the ConcertIt waitlist.
 
 ConcertIt lets everyone at an artist-authorized show film in the app, then syncs every angle into one multi-angle concert film you can relive after the night ends.
 
-What happens next: our first pilots run in January 2027. We'll email you when the first shows are announced${s.wants ? `, and we've noted you'd love to see ConcertIt at: ${s.wants}` : ''}.
+What happens next: our first pilots run in January 2027. We'll email you when the first shows are announced.
 
 Reply to this email any time — a real person reads it.
 
@@ -89,6 +90,7 @@ async function sendResend(apiKey, msg) {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(msg),
+    signal: AbortSignal.timeout(8000),
   });
   if (!r.ok) throw new Error(`resend ${r.status}: ${(await r.text()).slice(0, 200)}`);
   return r.json();
@@ -97,17 +99,26 @@ async function sendResend(apiKey, msg) {
 export async function handleSignup(store, body, env = process.env, sender = sendResend) {
   const s = normalizeSignup(body);
   if (s.error) return { status: 422, body: { error: s.error } };
+  // Dedupe: a repeat signup for the same email+kind gets no second
+  // welcome email, so the form can't be used to bomb an inbox.
+  if (store.list().some((r) => r.email === s.email && r.kind === s.kind)) {
+    return { status: 201, body: { ok: true, recorded: true, duplicate: true, emailSent: false } };
+  }
   store.record(s);
   const from = env.WAITLIST_FROM || 'ConcertIt <hello@concertitshows.com>';
   const notify = env.WAITLIST_NOTIFY || 'concertitshows@gmail.com';
   if (!env.RESEND_API_KEY) return { status: 201, body: { ok: true, recorded: true, emailSent: false, reason: 'sender_not_configured' } };
   const w = welcomeEmail(s);
   const n = notifyEmail(s);
+  let emailSent = false;
   try {
     await sender(env.RESEND_API_KEY, { from, to: [s.email], reply_to: 'hello@concertitshows.com', subject: w.subject, text: w.text });
+    emailSent = true;
+  } catch { /* fall through: recorded, generic reason only */ }
+  let notifySent = false;
+  try {
     await sender(env.RESEND_API_KEY, { from, to: [notify], reply_to: s.email, subject: n.subject, text: n.text });
-    return { status: 201, body: { ok: true, recorded: true, emailSent: true } };
-  } catch (e) {
-    return { status: 201, body: { ok: true, recorded: true, emailSent: false, reason: String(e.message || e).slice(0, 200) } };
-  }
+    notifySent = true;
+  } catch { /* a failed notification must not mask a sent welcome */ }
+  return { status: 201, body: { ok: true, recorded: true, emailSent, notifySent, ...(emailSent ? {} : { reason: 'send_failed' }) } };
 }
