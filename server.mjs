@@ -51,6 +51,7 @@ import { AuthStore, RateLimiter, loadPepper, logHash, makeLogger, safeEqual } fr
 import { CONSENT_VERSION, LIMITS, ShowStore, deviceKeyOf, joinPageHtml, normalizeJoinCode, splitPlanBySongs } from './join.mjs';
 import { RECOGNITION_PROVIDERS, SongCatalog, applyRecognition, needsRecognition, normalizeSongs, parentShowId, recognizeSample, recognitionConfigured, songShowId } from './songs.mjs';
 import { SegmentStore, assembleTimeline, normalizeSegment, segmentClipId, segmentsToPlanSegments, songCompleteness } from './segments.mjs';
+import { WaitlistStore, handleSignup } from './waitlist.mjs';
 import { pathToFileURL } from 'node:url';
 
 const exec = promisify(execFile);
@@ -80,6 +81,7 @@ mkdirSync(DATA, { recursive: true });
 const pepper = loadPepper(DATA);
 const authStore = new AuthStore(DATA, pepper);
 const showStore = new ShowStore(DATA, pepper);
+const waitlistStore = new WaitlistStore(DATA);
 if (process.env.SEED_SHOW_JSON) { try { const seed = JSON.parse(process.env.SEED_SHOW_JSON);
   if (!showStore.showByCode(seed.joinCode)) showStore.createShow(seed); } catch {} }
 const songCatalog = new SongCatalog(DATA);
@@ -1586,6 +1588,20 @@ export function createFilmServer() {
     const seg = url.pathname.split('/').filter(Boolean).map((x)=>{try{return decodeURIComponent(x);}catch{return x;}});
     if (req.method === 'OPTIONS') { res.writeHead(204, { ...securityHeaders(req), 'Access-Control-Allow-Methods': 'GET,PUT,POST', 'Access-Control-Allow-Headers': 'Content-Type,Range,Authorization' }).end(); return; }
     if (!rate(req,res,'api',RATE.api,60e3)) return;
+    /* ---- Waitlist: fan/artist signup -> record + welcome email ---- */
+    if (req.method === 'POST' && url.pathname === '/v1/waitlist') {
+      if (!rate(req,res,'waitlist',20,3600e3)) return;
+      return readJsonBody(req, async (body,err)=>{ if(err) return json(res,413,{error:'body too large'},req);
+        let b; try { b=JSON.parse(body||'{}'); } catch { return json(res,422,{error:'invalid json'},req); }
+        if (b.website) return json(res,201,{ok:true,recorded:false,emailSent:false},req); // honeypot
+        const out = await handleSignup(waitlistStore, b);
+        log('info','waitlist_signup',{kind:b.kind==='artist'?'artist':'fan',emailSent:out.body.emailSent===true});
+        return json(res,out.status,out.body,req); });
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/admin/waitlist') {
+      if (!isAdmin(req)) return json(res,401,{error:'unauthorized'},req);
+      return json(res,200,{signups:waitlistStore.list()},req);
+    }
     /* ---- Phase A auth: one-time codes + opaque sessions ---- */
     if (req.method === 'POST' && url.pathname === '/v1/admin/code-batches') {
       if (!isAdmin(req)) return json(res,401,{error:'unauthorized'},req);
